@@ -75,6 +75,10 @@ var ErrRecordDiscarded = errors.New("WAL record discarded due to history diverge
 // ErrClosed is returned when an operation is attempted on a closed stream or when the stream is closed while waiting.
 var ErrClosed = errors.New("stream closed")
 
+// ErrWriterLockLost is returned when a stream handle that previously held the writer
+// lock reconnects and finds that another client wrote to the stream in between.
+var ErrWriterLockLost = errors.New("writer lock lost")
+
 // processClientID is generated once per process and sent in Hello.client_id
 // so the WAL buffer can enforce per-process stream writer lock ownership.
 var processClientID = uuid.New().String()
@@ -83,8 +87,9 @@ var processClientID = uuid.New().String()
 // half-close and end cleanly with the WAL buffer before cancelling it.
 const releaseTimeout = 2 * time.Second
 
-// DegradedError indicates that the WAL stream encountered an unrecoverable local store failure
-// (such as segment truncation error) and cannot safely accept or wait for further writes.
+// DegradedError indicates that the WAL stream encountered an unrecoverable failure
+// (such as a segment truncation error or writer lock loss) and cannot safely accept
+// or wait for further writes.
 type DegradedError struct {
 	Cause error
 	At    time.Time
@@ -259,6 +264,11 @@ type streamImpl struct {
 	flushRequestedWhileInFlight bool
 	degradedTruncateSeq         uint64
 	reconciling                 bool
+	// lockGranted is set after the first completed HelloAck and never cleared. Guarded by mu.
+	lockGranted bool
+	// unverifiedGrant records that a non-resumed reconnect grant has not yet finished
+	// checking for writes by another client (for example if Tail failed transiently). Guarded by mu.
+	unverifiedGrant bool
 	// lastSessionErr records the most recent error from a failed replication session. Guarded by mu.
 	lastSessionErr error
 
@@ -837,6 +847,13 @@ func (s *streamImpl) Close() error {
 }
 
 func (s *streamImpl) retryDegradedTruncate(ctx context.Context) bool {
+	s.mu.RLock()
+	permanent := errors.Is(s.degradedErr, ErrWriterLockLost)
+	s.mu.RUnlock()
+	if permanent {
+		return false
+	}
+
 	backoff := 1 * time.Second
 	if s.opts.degradedRetryInitialBackoff > 0 {
 		backoff = s.opts.degradedRetryInitialBackoff
@@ -1017,27 +1034,14 @@ func (s *streamImpl) runStreamSession() error {
 	}
 	s.helloAckReceived.Store(true)
 
-	if err := s.handleHelloAck(ctx, helloAck); err != nil {
+	err = s.handleHelloAck(ctx, helloAck)
+	lockLost := errors.Is(err, ErrWriterLockLost)
+	if err != nil && !lockLost {
 		s.initialHelloAckOnce.Do(func() {
 			s.initialHelloAckErr = err
 			close(s.initialHelloAckDone)
 		})
 		return fmt.Errorf("handleHelloAck failed: %w", err)
-	}
-	s.mu.Lock()
-	s.initialHelloAckErr = nil
-	s.lastSessionErr = nil
-	s.mu.Unlock()
-	s.initialHelloAckOnce.Do(func() {
-		close(s.initialHelloAckDone)
-	})
-
-	// The stream ID is kept in the message string because tests/e2e matches it verbatim.
-	if s.target != "" {
-		scoped.Log(ctx).Info(fmt.Sprintf("WAL client stream %s: replication session established", s.streamID),
-			"target", s.target)
-	} else {
-		scoped.Log(ctx).Info(fmt.Sprintf("WAL client stream %s: replication session established", s.streamID))
 	}
 
 	// 3. Concurrently receive Acks while replaying and sending newly appended records.
@@ -1052,7 +1056,7 @@ func (s *streamImpl) runStreamSession() error {
 				recvErrCh <- err
 				return
 			}
-			if ack := ackResp.GetAck(); ack != nil {
+			if ack := ackResp.GetAck(); ack != nil && !lockLost {
 				firstAck.Do(func() {
 					scoped.Log(ctx).Info("WAL client stream first ack after reconnect",
 						"witnessWatermark", ack.WitnessAckedStreamSeq, "s3Watermark", ack.S3AckedStreamSeq)
@@ -1066,15 +1070,52 @@ func (s *streamImpl) runStreamSession() error {
 		if err := stream.CloseSend(); err != nil {
 			return fmt.Errorf("failed to half-close Append stream: %w", err)
 		}
+		timeout := s.releaseTimeout
+		if timeout <= 0 {
+			timeout = releaseTimeout
+		}
+		releaseTimer := time.NewTimer(timeout)
+		defer releaseTimer.Stop()
 		select {
 		case err := <-recvErrCh:
 			if errors.Is(err, io.EOF) {
 				return nil
 			}
 			return err
+		case <-releaseTimer.C:
+			scoped.Log(ctx).Info("timed out waiting for WAL buffer to release writer lock; cancelling", "timeout", timeout)
+			cancel()
+			<-recvErrCh
+			return context.DeadlineExceeded
 		case <-ctx.Done():
 			return ctx.Err()
 		}
+	}
+
+	if lockLost {
+		if closeErr := closeCleanly(); closeErr != nil {
+			scoped.Log(ctx).Info("failed to close Append stream cleanly after writer lock loss", "err", closeErr)
+		}
+		s.mu.Lock()
+		degradedErr := s.setDegradedLocked(ctx, ErrWriterLockLost, 0)
+		s.mu.Unlock()
+		return degradedErr
+	}
+
+	s.mu.Lock()
+	s.initialHelloAckErr = nil
+	s.lastSessionErr = nil
+	s.mu.Unlock()
+	s.initialHelloAckOnce.Do(func() {
+		close(s.initialHelloAckDone)
+	})
+
+	// The stream ID is kept in the message string because tests/e2e matches it verbatim.
+	if s.target != "" {
+		scoped.Log(ctx).Info(fmt.Sprintf("WAL client stream %s: replication session established", s.streamID),
+			"target", s.target)
+	} else {
+		scoped.Log(ctx).Info(fmt.Sprintf("WAL client stream %s: replication session established", s.streamID))
 	}
 
 	select {
@@ -1163,15 +1204,24 @@ func (s *streamImpl) handleHelloAck(ctx context.Context, helloAck *pb.HelloAck) 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	mayHaveLostLock := s.unverifiedGrant || (s.lockGranted && !helloAck.Resumed)
+	if mayHaveLostLock {
+		s.unverifiedGrant = true
+	}
+
 	witnessHead := helloAck.WitnessAckedStreamSeq
 	scoped.Log(ctx).Info("WAL client stream HelloAck received",
-		"witnessWatermark", witnessHead, "s3Watermark", helloAck.S3AckedStreamSeq, "localHead", s.localSeq)
+		"witnessWatermark", witnessHead, "s3Watermark", helloAck.S3AckedStreamSeq, "localHead", s.localSeq, "resumed", helloAck.Resumed)
 	if witnessHead > s.localSeq {
+		if mayHaveLostLock {
+			s.reconciling = true
+			return ErrWriterLockLost
+		}
 		scoped.Log(ctx).Info("buffer witness watermark is ahead of local stream head; continuing sequence numbering from buffer head",
 			"witnessWatermark", witnessHead, "localHead", s.localSeq)
 		s.localSeq = witnessHead
-	} else if witnessHead > 0 && s.localSeq > witnessHead {
-		// Local history has records above the buffer's witness watermark.
+	} else if witnessHead > 0 && (s.localSeq > witnessHead || (mayHaveLostLock && s.localSeq == witnessHead)) {
+		// Local history has records at or above the buffer's witness watermark.
 		// Check if local record at witnessHead matches the authoritative buffer record.
 		s.retainedMu.RLock()
 		var localRecAtHead *wal.ClientRecord
@@ -1206,8 +1256,12 @@ func (s *streamImpl) handleHelloAck(ctx context.Context, helloAck *pb.HelloAck) 
 				return fmt.Errorf("record at witness head %d not found in buffer stream tail", witnessHead)
 			}
 
-			// Only discard if buffer returns a record at witnessHead and its content differs
+			// Only diverge if buffer returns a record at witnessHead and its content differs
 			if !bytes.Equal(localRecAtHead.Payload, bufferPayload) {
+				if mayHaveLostLock {
+					s.reconciling = true
+					return ErrWriterLockLost
+				}
 				// 1. Order on-disk truncate before the memory mutation so that a failure
 				// leaves memory and disk consistent, allowing divergence to be re-detected on retry.
 				if s.store != nil {
@@ -1272,6 +1326,8 @@ func (s *streamImpl) handleHelloAck(ctx context.Context, helloAck *pb.HelloAck) 
 		s.cleanupS3AckedLocked(ctx, helloAck.S3AckedStreamSeq)
 	}
 
+	s.lockGranted = true
+	s.unverifiedGrant = false
 	s.notifyWaitersLocked()
 	s.reconciling = false
 	if s.cond != nil {

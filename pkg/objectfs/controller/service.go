@@ -752,6 +752,16 @@ func (s *Server) getOrCreateVolume(volumeID string) (*Volume, error) {
 	if ok && volume.IsDeleted() {
 		return nil, status.Errorf(codes.NotFound, "volume %s has been deleted", volumeID)
 	}
+	if ok && volume.writerLockLost() {
+		// Another controller wrote to the volume's stream, so everything this
+		// Volume holds in memory is stale. Close (not Stop: nothing may drain
+		// through the lost stream) and fall through to reload from the stream.
+		if err := volume.Close(); err != nil {
+			scoped.Log(context.Background()).Error(err, "failed to close volume after writer lock loss", "volume", volumeID)
+		}
+		delete(s.volumes, volumeID)
+		ok = false
+	}
 	if !ok {
 		var err error
 		volume, err = s.createVolumeInstanceLocked(volumeID)
@@ -1091,11 +1101,45 @@ func (s *Server) CreateVolumeFromSnapshot(ctx context.Context, newVolumeID, sour
 	return nil
 }
 
-// withVolume resolves the volume for volumeID and runs body with it.
+// writerLockLostResendDelay is the retry delay returned when a request fails due to writer lock loss.
+const writerLockLostResendDelay = 20 * time.Millisecond
+
+// errnoResponse is implemented by gRPC responses that carry a POSIX errno in their error field.
+type errnoResponse interface {
+	GetError() int32
+}
+
+// withVolume resolves the volume for volumeID, runs body with it, and converts
+// a failure into a resend status if that volume lost its writer lock during the
+// request. Use withVolume for handlers whose response implements errnoResponse
+// (failure is a non-nil error or a non-zero response errno); use
+// withVolumeStatusOnly for handlers whose response has no errno field.
 // Empty volumeID returns codes.InvalidArgument; volume lookup or load failures
 // are mapped with volInitError.
-func withVolume[Response any](ctx context.Context, s *Server, volumeID string,
+func withVolume[Response errnoResponse](ctx context.Context, s *Server, volumeID string,
 	body func(volume *Volume) (Response, error)) (Response, error) {
+	return runWithVolume(ctx, s, volumeID, body, func(response Response, err error) bool {
+		return err != nil || response.GetError() != 0
+	})
+}
+
+// withVolumeStatusOnly resolves the volume for volumeID, runs body with it, and
+// converts a non-nil error into a resend status if that volume lost its writer
+// lock during the request. Use withVolumeStatusOnly for handlers whose response
+// has no POSIX errno field and reports failure only via gRPC status errors; use
+// withVolume for handlers whose response implements errnoResponse.
+// Empty volumeID returns codes.InvalidArgument; volume lookup or load failures
+// are mapped with volInitError.
+func withVolumeStatusOnly[Response any](ctx context.Context, s *Server, volumeID string,
+	body func(volume *Volume) (Response, error)) (Response, error) {
+	return runWithVolume(ctx, s, volumeID, body, func(_ Response, err error) bool {
+		return err != nil
+	})
+}
+
+func runWithVolume[Response any](ctx context.Context, s *Server, volumeID string,
+	body func(volume *Volume) (Response, error),
+	failed func(response Response, err error) bool) (Response, error) {
 	if volumeID == "" {
 		var zero Response
 		return zero, status.Error(codes.InvalidArgument, "volume_id is required")
@@ -1105,7 +1149,20 @@ func withVolume[Response any](ctx context.Context, s *Server, volumeID string,
 		var zero Response
 		return zero, volInitError(err)
 	}
-	return body(volume)
+	response, err := body(volume)
+	if failed(response, err) && volume.writerLockLost() {
+		// Return a resend status (codes.Unavailable with RetryInfo) when the
+		// handler failed and the volume it ran on lost its WAL stream writer
+		// lock during the request. Replacing this failure is safe because the
+		// old volume's answer is void — its writes were never accepted by the
+		// stream — and getOrCreateVolume reloads the volume on the next call.
+		// A successful answer is never replaced.
+		scoped.Log(ctx).V(2).Info("request invalidated by writer lock loss; asking caller to resend",
+			"volume", volumeID, "delay", writerLockLostResendDelay)
+		var zero Response
+		return zero, grpcutil.ResendStatus("volume reloading after writer lock loss", writerLockLostResendDelay)
+	}
+	return response, err
 }
 
 // RestoreSnapshot restores the volume filesystem state to a specific snapshot in-place.
@@ -1134,7 +1191,7 @@ func (s *Server) RestoreSnapshot(ctx context.Context, req *pb.RestoreSnapshotReq
 		s.restoringMu.Unlock()
 	}()
 
-	return withVolume(ctx, s, volumeID,
+	return withVolumeStatusOnly(ctx, s, volumeID,
 		func(volume *Volume) (*pb.RestoreSnapshotResponse, error) {
 			snapshotInfo, err := volume.RestoreSnapshot(ctx, req.GetSnapshotName())
 			if err != nil {
@@ -1735,7 +1792,7 @@ func (s *Server) ListVolumes(ctx context.Context, req *pb.ListVolumesRequest) (*
 }
 
 func (s *Server) ListSnapshots(ctx context.Context, req *pb.ListSnapshotsRequest) (*pb.ListSnapshotsResponse, error) {
-	return withVolume(ctx, s, req.GetVolumeId(),
+	return withVolumeStatusOnly(ctx, s, req.GetVolumeId(),
 		func(volume *Volume) (*pb.ListSnapshotsResponse, error) {
 			allSnapshots, err := volume.ListSnapshots(ctx)
 			if err != nil {
@@ -1798,7 +1855,7 @@ func (s *Server) ListSnapshots(ctx context.Context, req *pb.ListSnapshotsRequest
 }
 
 func (s *Server) CreateSnapshot(ctx context.Context, req *pb.CreateSnapshotRequest) (*pb.CreateSnapshotResponse, error) {
-	return withVolume(ctx, s, req.GetVolumeId(),
+	return withVolumeStatusOnly(ctx, s, req.GetVolumeId(),
 		func(volume *Volume) (*pb.CreateSnapshotResponse, error) {
 			snapName, err := volume.CreateSnapshot(ctx, req.GetName())
 			if err != nil {
