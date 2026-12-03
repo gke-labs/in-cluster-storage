@@ -614,3 +614,18 @@ func TestIsStepHung(t *testing.T) {
 		})
 	}
 }
+
+func TestCountDistinctReplicationStreams(t *testing.T) {
+	logs := strings.Join([]string{
+		`I1129 16:31:12.541320 1 client.go:1114] "WAL client stream replication session established" stream="bcbd6a30-090a-467e-a337-033aa256d005" target="wal-buffer:50051"`,
+		`I1129 16:31:13.000000 1 client.go:1114] "WAL client stream replication session established" volume="vol-1" stream="11111111-2222-3333-4444-555555555555"`,
+		`I1129 16:31:14.000000 1 client.go:1114] "WAL client stream replication session established" stream="bcbd6a30-090a-467e-a337-033aa256d005" target="wal-buffer:50051"`,
+		`I1129 16:31:15.000000 1 client.go:1211] "WAL client stream HelloAck received" stream="99999999-9999-9999-9999-999999999999"`,
+	}, "\n")
+	if got := countDistinctReplicationStreams(logs); got != 2 {
+		t.Fatalf("countDistinctReplicationStreams = %d, want 2", got)
+	}
+	if got := countDistinctReplicationStreams("no matching lines\n"); got != 1 {
+		t.Fatalf("countDistinctReplicationStreams(empty) = %d, want default 1", got)
+	}
+}

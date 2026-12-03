@@ -3128,13 +3128,18 @@ func deletePodBounded(t *testing.T, h *Harness, podName, namespace string, timeo
 	t.Fatalf("Timed out waiting %v for pod %s to be deleted", timeout, podName)
 }
 
-var controllerReplicationSessionRegex = regexp.MustCompile(`WAL client stream (\S+): replication session established`)
+var controllerReplicationSessionRegex = regexp.MustCompile(`"WAL client stream replication session established"[^\n]*\bstream="([^"]+)"`)
 
 // countDistinctControllerReplicationStreams parses the controller logs and returns
 // the number of distinct stream IDs that have established a replication session.
 // If no established sessions are found in the logs yet, it returns 1 as the default stream count.
 func countDistinctControllerReplicationStreams(h *Harness) int {
-	logs := h.GetPodLogsByName("objectfs-controller-0", "default")
+	return countDistinctReplicationStreams(h.GetPodLogsByName("objectfs-controller-0", "default"))
+}
+
+// countDistinctReplicationStreams returns the number of distinct stream IDs
+// that established a replication session in logs, or 1 if none are present.
+func countDistinctReplicationStreams(logs string) int {
 	matches := controllerReplicationSessionRegex.FindAllStringSubmatch(logs, -1)
 	streams := make(map[string]struct{})
 	for _, m := range matches {
