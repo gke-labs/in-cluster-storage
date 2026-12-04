@@ -295,6 +295,10 @@ type Server struct {
 	// lastPosition is the highest global position assigned to any committed log record. Guarded by mu.
 	lastPosition uint64
 
+	// lastAssignedPosition is the highest global position assigned to any planned log record,
+	// including records from failed batches whose positions stay consumed. Guarded by mu.
+	lastAssignedPosition uint64
+
 	// lastFlushedPosition is the highest global position successfully flushed to object storage. Guarded by mu.
 	lastFlushedPosition uint64
 
@@ -518,22 +522,23 @@ func NewServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 	}
 
 	s := &Server{
-		cfg:                 cfg,
-		backend:             cfg.Backend,
-		writerLockGrace:     cfg.WriterLockGrace,
-		clock:               cfg.Clock,
-		holderStore:         holderStore,
-		lastPosition:        localMaxPos,
-		lastFlushedPosition: lastFlushedPos,
-		flushedSegments:     discoveredSegments,
-		streams:             make(map[string]*streamState),
-		streamStore:         streamStore,
-		localStore:          localStore,
-		unflushedRecords:    unflushed,
-		unflushedBytes:      unflushedBytes,
-		incomingChan:        make(chan incomingItem, 1024),
-		tailWaiters:         make(map[chan struct{}]struct{}),
-		stopChan:            make(chan struct{}),
+		cfg:                  cfg,
+		backend:              cfg.Backend,
+		writerLockGrace:      cfg.WriterLockGrace,
+		clock:                cfg.Clock,
+		holderStore:          holderStore,
+		lastPosition:         localMaxPos,
+		lastAssignedPosition: localMaxPos,
+		lastFlushedPosition:  lastFlushedPos,
+		flushedSegments:      discoveredSegments,
+		streams:              make(map[string]*streamState),
+		streamStore:          streamStore,
+		localStore:           localStore,
+		unflushedRecords:     unflushed,
+		unflushedBytes:       unflushedBytes,
+		incomingChan:         make(chan incomingItem, 1024),
+		tailWaiters:          make(map[chan struct{}]struct{}),
+		stopChan:             make(chan struct{}),
 	}
 	s.flushCond = sync.NewCond(&s.flushMu)
 
@@ -1399,7 +1404,7 @@ func (p *batchPlan) isRejected(sessionError *atomic.Pointer[error]) bool {
 
 // planBatchLocked builds the per-stream batch planning state and constructs contiguous,
 // deduplicated log records. It must be called with s.mu held. planBatchLocked assigns log
-// positions (it advances s.lastPosition) and creates the stream state in s.streams if missing.
+// positions (it advances s.lastAssignedPosition) and creates the stream state in s.streams if missing.
 // Records at or below accepted are dropped as duplicates; a record above accepted+1 is refused
 // along with any subsequent records from that session.
 func (s *Server) planBatchLocked(items []incomingItem) *batchPlan {
@@ -1453,9 +1458,9 @@ func (s *Server) planBatchLocked(items []incomingItem) *batchPlan {
 		}
 		stream.lastSeq = item.streamSeq
 
-		s.lastPosition++
+		s.lastAssignedPosition++
 		record := &wal.LogRecord{
-			Position:  s.lastPosition,
+			Position:  s.lastAssignedPosition,
 			StreamID:  item.streamID,
 			StreamSeq: item.streamSeq,
 			Payload:   item.payload,
@@ -1584,6 +1589,9 @@ func (s *Server) commitItems(ctx context.Context, items []incomingItem) {
 		klog.Errorf("Failed writing batch to local log segment store: %v", err)
 		s.applyBatchLocked(ctx, plan, err)
 		return
+	}
+	if len(plan.records) > 0 {
+		s.lastPosition = plan.records[len(plan.records)-1].Position
 	}
 
 	s.streamStore.AppendRecords(plan.records)
@@ -1886,6 +1894,9 @@ func (s *Server) Tail(req *pb.TailRequest, stream pb.WalBuffer_TailServer) error
 		// 3. Read committed unflushed records from local LogSegmentStore
 		if currentPos <= serverLastPos {
 			err := s.localStore.ReadFrom(currentPos, func(rec *wal.LogRecord) error {
+				if rec.Position > serverLastPos {
+					return nil
+				}
 				if rec.Position >= currentPos {
 					if err := sendRecord(rec); err != nil {
 						return err

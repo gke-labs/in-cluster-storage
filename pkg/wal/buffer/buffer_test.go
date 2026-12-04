@@ -36,7 +36,9 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/wal"
 	"github.com/google/uuid"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 func startTestServer(t *testing.T, backend objectstore.Backend, dataDir string) (*Server, string, func()) {
@@ -176,13 +178,18 @@ func (h *testBufferHandle) StopWithoutFlush() {
 }
 
 func startTestServerHandle(t *testing.T, backend objectstore.Backend, dataDir string) *testBufferHandle {
-	ctx := t.Context()
-	srv, err := NewServer(ctx, ServerConfig{
+	return startTestServerHandleWithConfig(t, ServerConfig{
 		Backend:       backend,
 		DataDir:       dataDir,
 		FlushInterval: 10 * time.Second,
 		BatchMaxDelay: 2 * time.Millisecond,
 	})
+}
+
+func startTestServerHandleWithConfig(t *testing.T, config ServerConfig) *testBufferHandle {
+	t.Helper()
+	ctx := t.Context()
+	srv, err := NewServer(ctx, config)
 	if err != nil {
 		t.Fatalf("failed to create server: %v", err)
 	}
@@ -1377,5 +1384,171 @@ func TestServerClose_WaitsForLoopGoroutines(t *testing.T) {
 
 	if loops := srv.ActiveLoops(); loops != 0 {
 		t.Fatalf("expected 0 active loops after Close, got %d", loops)
+	}
+}
+
+func collectTailRecordsWithin(t *testing.T, address string, request *pb.TailRequest, wait time.Duration) []*pb.LogRecord {
+	t.Helper()
+	connection, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	defer func() {
+		if closeErr := connection.Close(); closeErr != nil {
+			t.Errorf("close connection: %v", closeErr)
+		}
+	}()
+
+	tailCtx, cancel := context.WithTimeout(t.Context(), wait)
+	defer cancel()
+
+	stream, err := pb.NewWalBufferClient(connection).Tail(tailCtx, request)
+	if err != nil {
+		t.Fatalf("Tail failed: %v", err)
+	}
+	var records []*pb.LogRecord
+	for {
+		response, err := stream.Recv()
+		if err != nil {
+			if status.Code(err) == codes.DeadlineExceeded || errors.Is(err, context.DeadlineExceeded) {
+				return records
+			}
+			t.Fatalf("Tail recv failed: %v", err)
+		}
+		if record := response.GetRecord(); record != nil {
+			records = append(records, record)
+		}
+	}
+}
+
+func TestAppend_FailedBatchNotServedOrRevived(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	backend := inmemorystorage.New()
+	dataDir := t.TempDir()
+	streamA, streamB, streamC := uuid.New(), uuid.New(), uuid.New()
+
+	// Segment header (16B) + two 2-byte records (2*46B) = 108B <= 120B,
+	// so A1 and B1 fit in segment 1 and B2 forces rotation to position 3.
+	config := ServerConfig{
+		Backend:       backend,
+		DataDir:       dataDir,
+		FlushInterval: 10 * time.Second,
+		FlushBytes:    120,
+		BatchMaxDelay: 150 * time.Millisecond,
+		BatchMaxSize:  2 * (wal.LogHeaderSize + 2),
+	}
+	handleOne := startTestServerHandleWithConfig(t, config)
+
+	sessionA, _ := openClientSession(ctx, t, handleOne.addr, streamA, "")
+	sessionB, _ := openClientSession(ctx, t, handleOne.addr, streamB, "")
+	ackA, err := sessionA.appendRecord(1, []byte("A1"))
+	if err != nil || ackA.GetWitnessAckedStreamSeq() != 1 {
+		t.Fatalf("append A1 failed: ack=%v err=%v", ackA, err)
+	}
+	sessionA.close(t)
+
+	blockingPath := filepath.Join(dataDir, "log-0000000000000000003.wal")
+	if err := os.Mkdir(blockingPath, 0o755); err != nil {
+		t.Fatalf("os.Mkdir(%s) failed: %v", blockingPath, err)
+	}
+
+	// Send B1 and B2 together so they commit in one batch: B1 writes into segment 1,
+	// then rotation for B2 at position 3 fails.
+	for _, record := range []struct {
+		sequence uint64
+		payload  string
+	}{{1, "B1"}, {2, "B2"}} {
+		if err := sessionB.stream.Send(&pb.AppendRequest{
+			Msg: &pb.AppendRequest_Record{
+				Record: &pb.AppendRecord{StreamSeq: record.sequence, Payload: []byte(record.payload)},
+			},
+		}); err != nil {
+			t.Fatalf("send B%d failed: %v", record.sequence, err)
+		}
+	}
+	_, appendBErr := sessionB.stream.Recv()
+	sessionB.close(t)
+	if status.Code(appendBErr) != codes.Internal {
+		t.Fatalf("expected codes.Internal on mid-batch rotation failure, got %v: %v", status.Code(appendBErr), appendBErr)
+	}
+
+	// Before restart: unfiltered Tail must serve only A1 at 1, and Tail of B must be empty.
+	beforeUnfiltered := collectTailRecordsWithin(t, handleOne.addr, &pb.TailRequest{FromPosition: 1}, 100*time.Millisecond)
+	if len(beforeUnfiltered) != 1 || beforeUnfiltered[0].Position != 1 || string(beforeUnfiltered[0].Payload) != "A1" {
+		t.Errorf("before restart unfiltered Tail = %v, want only A1 at position 1", beforeUnfiltered)
+	}
+	if beforeB := collectTailRecordsWithin(t, handleOne.addr, &pb.TailRequest{StreamId: streamB[:]}, 100*time.Millisecond); len(beforeB) != 0 {
+		t.Errorf("before restart Tail(B) = %v, want empty", beforeB)
+	}
+
+	// Positions 2 and 3 stay consumed; C1 must land at position 4.
+	sessionC, _ := openClientSession(ctx, t, handleOne.addr, streamC, "")
+	ackC, err := sessionC.appendRecord(1, []byte("C1"))
+	sessionC.close(t)
+	if err != nil || ackC.GetWitnessAckedStreamSeq() != 1 {
+		t.Fatalf("append C1 failed: ack=%v err=%v", ackC, err)
+	}
+
+	handleOne.StopWithoutFlush()
+	if err := os.Remove(blockingPath); err != nil {
+		t.Fatalf("os.Remove(%s) failed: %v", blockingPath, err)
+	}
+
+	// Restart on the same disk: B must remain unwitnessed and absent from both Tails.
+	handleTwo := startTestServerHandleWithConfig(t, config)
+	recoveredB, helloB := openClientSession(ctx, t, handleTwo.addr, streamB, "")
+	defer recoveredB.close(t)
+	if helloB.GetWitnessAckedStreamSeq() != 0 {
+		t.Errorf("after restart stream B witness watermark = %d, want 0", helloB.GetWitnessAckedStreamSeq())
+	}
+
+	afterUnfiltered := collectTailRecordsWithin(t, handleTwo.addr, &pb.TailRequest{FromPosition: 1}, 100*time.Millisecond)
+	if len(afterUnfiltered) != 2 ||
+		afterUnfiltered[0].Position != 1 || string(afterUnfiltered[0].Payload) != "A1" ||
+		afterUnfiltered[1].Position != 4 || string(afterUnfiltered[1].Payload) != "C1" {
+		t.Errorf("after restart unfiltered Tail = %v, want [A1@1 C1@4]", afterUnfiltered)
+	}
+	if afterB := collectTailRecordsWithin(t, handleTwo.addr, &pb.TailRequest{StreamId: streamB[:]}, 100*time.Millisecond); len(afterB) != 0 {
+		t.Errorf("after restart Tail(B) = %v, want empty", afterB)
+	}
+
+	// Re-sending sequence 1 for B with different content must be accepted and served.
+	ackBNew, err := recoveredB.appendRecord(1, []byte("B1-new"))
+	if err != nil || ackBNew.GetWitnessAckedStreamSeq() != 1 {
+		t.Fatalf("append replacement B1 failed: ack=%v err=%v", ackBNew, err)
+	}
+	replayedB := collectTailRecordsWithin(t, handleTwo.addr, &pb.TailRequest{StreamId: streamB[:]}, 100*time.Millisecond)
+	if len(replayedB) != 1 || replayedB[0].StreamSeq != 1 || string(replayedB[0].Payload) != "B1-new" {
+		t.Fatalf("after replacement Tail(B) = %v, want [B1-new@seq1]", replayedB)
+	}
+}
+
+func TestTail_UnfilteredBoundedByCommittedPosition(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	handle := startTestServerHandle(t, inmemorystorage.New(), t.TempDir())
+	streamA, streamB := uuid.New(), uuid.New()
+
+	sessionA, _ := openClientSession(ctx, t, handle.addr, streamA, "")
+	ackA, err := sessionA.appendRecord(1, []byte("A1"))
+	sessionA.close(t)
+	if err != nil || ackA.GetWitnessAckedStreamSeq() != 1 {
+		t.Fatalf("append A1 failed: ack=%v err=%v", ackA, err)
+	}
+
+	// Stage an uncommitted record beyond lastPosition in localStore, matching the
+	// window while an in-flight batch has written bytes not yet acknowledged.
+	if err := handle.srv.localStore.AppendBatch([]*wal.LogRecord{
+		{Position: 2, StreamID: streamB, StreamSeq: 1, Payload: []byte("B1-uncommitted")},
+	}); err != nil {
+		t.Fatalf("stage uncommitted record failed: %v", err)
+	}
+
+	records := collectTailRecordsWithin(t, handle.addr, &pb.TailRequest{FromPosition: 1}, 100*time.Millisecond)
+	if len(records) != 1 || records[0].Position != 1 || string(records[0].Payload) != "A1" {
+		t.Fatalf("unfiltered Tail = %v, want only committed A1 at position 1", records)
 	}
 }
