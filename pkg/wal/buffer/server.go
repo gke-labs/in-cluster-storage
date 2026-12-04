@@ -53,6 +53,8 @@ const (
 	defaultStartupRetryInitialBackoff = 1 * time.Second
 	defaultStartupRetryMaxBackoff     = 15 * time.Second
 
+	defaultFlushRetryInterval = 5 * time.Second
+
 	spanFlush             = "wal.buffer.flush"
 	attributeFlushRecords = "wal.flush.records"
 	attributeFlushBytes   = "wal.flush.bytes"
@@ -67,6 +69,7 @@ const (
 	flushTriggerSizeThreshold flushTrigger = "size_threshold"
 	flushTriggerExplicit      flushTrigger = "explicit"
 	flushTriggerPeriodic      flushTrigger = "periodic"
+	flushTriggerRetry         flushTrigger = "retry"
 )
 
 // Clock provides time operations for Server.
@@ -350,6 +353,15 @@ type Server struct {
 
 	// Lifecycle and background worker coordination (self-synchronized; not guarded by a mutex).
 
+	// flushRetryPending is set when a flush fails and cleared when a flush
+	// succeeds. Checked when the retry timer fires so a retry after a
+	// subsequent success is a no-op.
+	flushRetryPending atomic.Bool
+
+	// flushRetryNotify wakes periodicFlushLoop when a flush fails so it can
+	// arm its retry timer if not already armed.
+	flushRetryNotify chan struct{}
+
 	// stopChan is closed on Server.Close to signal background workers and sessions to terminate.
 	stopChan chan struct{}
 
@@ -550,6 +562,7 @@ func NewServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 		unflushedBytes:      unflushedBytes,
 		incomingChan:        make(chan incomingItem, 1024),
 		tailWaiters:         make(map[chan struct{}]struct{}),
+		flushRetryNotify:    make(chan struct{}, 1),
 		stopChan:            make(chan struct{}),
 	}
 	s.flushCond = sync.NewCond(&s.flushMu)
@@ -1654,6 +1667,12 @@ func (s *Server) ActiveLoops() int {
 	return int(s.activeLoops.Load())
 }
 
+// periodicFlushLoop flushes buffered WAL segments on the configured interval
+// while healthy, and arms a retry timer for defaultFlushRetryInterval whenever
+// a flush fails. On a healthy server no retry timer is armed, so the loop only
+// wakes on the periodic ticker; if a flush succeeds while a retry timer is
+// already armed, the timer's expiration sees flushRetryPending cleared and
+// becomes a no-op.
 func (s *Server) periodicFlushLoop(interval time.Duration) {
 	defer s.periodicFlushWg.Done()
 	defer s.activeLoops.Add(-1)
@@ -1661,16 +1680,39 @@ func (s *Server) periodicFlushLoop(interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
+	var retryTimer *time.Timer
+	var retryChannel <-chan time.Time
+	defer func() {
+		if retryTimer != nil {
+			retryTimer.Stop()
+		}
+	}()
+
+	runFlush := func(trigger flushTrigger) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if _, err := s.flushInternal(ctx, trigger); err != nil {
+			scoped.Log(ctx).Error(err, "background flush failed", "trigger", string(trigger))
+		}
+	}
+
 	for {
 		select {
 		case <-s.stopChan:
 			return
-		case <-ticker.C:
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			if _, err := s.flushInternal(ctx, flushTriggerPeriodic); err != nil {
-				klog.Warningf("periodic flush failed: %v", err)
+		case <-s.flushRetryNotify:
+			if retryChannel == nil {
+				retryTimer = time.NewTimer(defaultFlushRetryInterval)
+				retryChannel = retryTimer.C
 			}
-			cancel()
+		case <-retryChannel:
+			retryChannel = nil
+			if !s.flushRetryPending.Load() {
+				continue
+			}
+			runFlush(flushTriggerRetry)
+		case <-ticker.C:
+			runFlush(flushTriggerPeriodic)
 		}
 	}
 }
@@ -1709,6 +1751,7 @@ func (s *Server) flushInternal(ctx context.Context, trigger flushTrigger) (*pb.F
 		s.isFlushing = false
 		if err == nil {
 			s.flushSeq++
+			s.flushRetryPending.Store(false)
 		} else {
 			s.unflushedMu.Lock()
 			s.unflushedRecords = append(recordsToFlush, s.unflushedRecords...)
@@ -1716,6 +1759,11 @@ func (s *Server) flushInternal(ctx context.Context, trigger flushTrigger) (*pb.F
 				s.unflushedBytes += int64(wal.LogHeaderSize + len(r.Payload))
 			}
 			s.unflushedMu.Unlock()
+			s.flushRetryPending.Store(true)
+			select {
+			case s.flushRetryNotify <- struct{}{}:
+			default:
+			}
 		}
 		s.flushCond.Broadcast()
 
