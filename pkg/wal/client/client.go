@@ -84,6 +84,10 @@ var ErrRecordDiscarded = errors.New("WAL record discarded due to history diverge
 // ErrClosed is returned when an operation is attempted on a closed stream or when the stream is closed while waiting.
 var ErrClosed = errors.New("stream closed")
 
+// ErrWriterLockLost is returned when a stream handle that previously held the writer
+// lock reconnects and finds that another client wrote to the stream in between.
+var ErrWriterLockLost = errors.New("writer lock lost")
+
 // processClientID is generated once per process and sent in Hello.client_id
 // so the WAL buffer can enforce per-process stream writer lock ownership.
 var processClientID = uuid.New().String()
@@ -92,8 +96,9 @@ var processClientID = uuid.New().String()
 // half-close and end cleanly with the WAL buffer before cancelling it.
 const releaseTimeout = 2 * time.Second
 
-// DegradedError indicates that the WAL stream encountered an unrecoverable local store failure
-// (such as segment truncation error) and cannot safely accept or wait for further writes.
+// DegradedError indicates that the WAL stream encountered an unrecoverable failure
+// (such as a segment truncation error or writer lock loss) and cannot safely accept
+// or wait for further writes.
 type DegradedError struct {
 	Cause error
 	At    time.Time
@@ -268,15 +273,28 @@ type stateVerifying struct{}
 func (stateVerifying) UnusableError() error          { return nil }
 func (stateVerifying) DegradedError() *DegradedError { return nil }
 
-// stateReady means the local records agree with the buffer. It persists across
-// reconnects.
+// stateReady means the local records agree with the buffer. Every subsequent
+// HelloAck moves it to stateReverifying until the server's head is checked.
 type stateReady struct{}
 
 func (stateReady) UnusableError() error          { return nil }
 func (stateReady) DegradedError() *DegradedError { return nil }
 
+// stateReverifying means a ready handle received a new HelloAck and has not
+// yet finished checking whether another client wrote to the stream in between.
+// It persists across failed sessions. Append does not wait in this state
+// because a ready handle that is merely disconnected already accepts appends
+// and waiting could last as long as the server is unreachable; if the lock is
+// then found lost, Wait at Witness or above fails with ErrWriterLockLost and
+// the local records are never sent.
+type stateReverifying struct{}
+
+func (stateReverifying) UnusableError() error          { return nil }
+func (stateReverifying) DegradedError() *DegradedError { return nil }
+
 // stateDegraded means the local truncate failed and every call fails with err
-// until the background truncate retry succeeds.
+// until the background truncate retry succeeds. It is only entered from
+// stateVerifying.
 type stateDegraded struct {
 	err         *DegradedError
 	truncateSeq uint64
@@ -284,6 +302,17 @@ type stateDegraded struct {
 
 func (s stateDegraded) UnusableError() error          { return s.err }
 func (s stateDegraded) DegradedError() *DegradedError { return s.err }
+
+// stateLockLost is terminal except for Close: a handle that had been ready
+// found records it did not write. Every call fails with err, and the
+// replication loop exits.
+type stateLockLost struct {
+	// err wraps ErrWriterLockLost and is returned by UnusableError and DegradedError.
+	err *DegradedError
+}
+
+func (s stateLockLost) UnusableError() error          { return s.err }
+func (s stateLockLost) DegradedError() *DegradedError { return s.err }
 
 // stateClosed is terminal: Close has been called. degraded carries the prior
 // degraded error, if any, so Degraded() still reports it after Close.
@@ -634,6 +663,12 @@ func (s *streamImpl) triggerFlushLocked() {
 	if _, closed := s.state.(stateClosed); closed {
 		return
 	}
+	// A Flush RPC may start while in stateReverifying (when a caller calls
+	// Flush or Wait(Permanent, requestFlush=true) during a head check). This is
+	// safe because Flush only asks the buffer to upload already-accepted
+	// segments and does not advance local watermarks or complete waiters;
+	// waiters still require Acks on a verified session or fail with
+	// ErrWriterLockLost if another writer is detected.
 	if s.flushInFlight {
 		s.flushRequestedWhileInFlight = true
 		return
@@ -805,12 +840,17 @@ func (s *streamImpl) Degraded() *DegradedError {
 }
 
 // setStateLocked moves the stream to next, wakes Append callers blocked on the
-// state, and returns the previous state. stateClosed is terminal: once closed
-// the state never changes. s.mu must be held for writing.
+// state, and returns the previous state. stateClosed is terminal, and
+// stateLockLost only transitions to stateClosed. s.mu must be held for writing.
 func (s *streamImpl) setStateLocked(next streamState) streamState {
 	previous := s.state
 	if _, closed := previous.(stateClosed); closed {
 		return previous
+	}
+	if _, lost := previous.(stateLockLost); lost {
+		if _, closing := next.(stateClosed); !closing {
+			return previous
+		}
 	}
 	s.state = next
 	if s.cond != nil {
@@ -820,28 +860,47 @@ func (s *streamImpl) setStateLocked(next streamState) streamState {
 }
 
 // unusableErrorLocked returns the error every public call fails with while the
-// stream is closed or degraded, and nil otherwise. s.mu must be held.
+// stream is closed, degraded, or lock-lost, and nil otherwise. s.mu must be held.
 func (s *streamImpl) unusableErrorLocked() error {
 	return s.state.UnusableError()
+}
+
+// failWaitersLocked constructs a DegradedError for cause, logs it with message,
+// fails every pending waiter with it, and clears the waiter list.
+// s.mu must be held for writing.
+func (s *streamImpl) failWaitersLocked(ctx context.Context, cause error, message string) *DegradedError {
+	degradedErr := &DegradedError{
+		Cause: cause,
+		At:    time.Now(),
+	}
+	scoped.Log(ctx).Error(degradedErr, message)
+	for _, w := range s.waiters {
+		w.done <- degradedErr
+	}
+	s.waiters = nil
+	return degradedErr
 }
 
 func (s *streamImpl) setDegradedLocked(ctx context.Context, cause error, truncateSeq uint64) *DegradedError {
 	if existing := s.state.DegradedError(); existing != nil {
 		return existing
 	}
-	degradedErr := &DegradedError{
-		Cause: cause,
-		At:    time.Now(),
-	}
-	scoped.Log(ctx).Error(degradedErr, "WAL client stream degraded")
-	for _, w := range s.waiters {
-		w.done <- degradedErr
-	}
-	s.waiters = nil
+	degradedErr := s.failWaitersLocked(ctx, cause, "WAL client stream degraded")
 	s.setStateLocked(stateDegraded{
 		err:         degradedErr,
 		truncateSeq: truncateSeq,
 	})
+	return degradedErr
+}
+
+// setLockLostLocked records ErrWriterLockLost, fails every pending waiter with
+// it, and moves the stream into stateLockLost. s.mu must be held for writing.
+func (s *streamImpl) setLockLostLocked(ctx context.Context) *DegradedError {
+	if existing := s.state.DegradedError(); existing != nil {
+		return existing
+	}
+	degradedErr := s.failWaitersLocked(ctx, ErrWriterLockLost, "WAL client stream writer lock lost")
+	s.setStateLocked(stateLockLost{err: degradedErr})
 	return degradedErr
 }
 
@@ -965,9 +1024,12 @@ func (s *streamImpl) backgroundReplicationLoop() {
 		}
 
 		s.mu.RLock()
-		_, isDegraded := s.state.(stateDegraded)
+		state := s.state
 		s.mu.RUnlock()
-		if isDegraded {
+		if _, isLockLost := state.(stateLockLost); isLockLost {
+			return
+		}
+		if _, isDegraded := state.(stateDegraded); isDegraded {
 			if !s.retryDegradedTruncate(s.cancelCtx) {
 				return
 			}
@@ -983,8 +1045,11 @@ func (s *streamImpl) backgroundReplicationLoop() {
 			s.mu.Unlock()
 		}
 		s.mu.RLock()
-		state := s.state
+		state = s.state
 		s.mu.RUnlock()
+		if _, isLockLost := state.(stateLockLost); isLockLost {
+			return
+		}
 		if _, isConnecting := state.(stateConnecting); isConnecting {
 			if _, resend := grpcutil.ResendDelay(err); resend {
 				s.initialHelloAckOnce.Do(func() {
@@ -1059,6 +1124,10 @@ func (s *streamImpl) runStreamSession() error {
 	s.mu.Unlock()
 
 	if err := s.handleHelloAck(ctx, helloAck); err != nil {
+		if errors.Is(err, ErrWriterLockLost) {
+			s.releaseLostLock(ctx, cancel, stream)
+			return err
+		}
 		s.initialHelloAckOnce.Do(func() {
 			s.initialHelloAckErr = err
 			close(s.initialHelloAckDone)
@@ -1073,12 +1142,10 @@ func (s *streamImpl) runStreamSession() error {
 		close(s.initialHelloAckDone)
 	})
 
-	// The stream ID is kept in the message string because tests/e2e matches it verbatim.
 	if s.target != "" {
-		scoped.Log(ctx).Info(fmt.Sprintf("WAL client stream %s: replication session established", s.streamID),
-			"target", s.target)
+		scoped.Log(ctx).Info("WAL client stream replication session established", "target", s.target)
 	} else {
-		scoped.Log(ctx).Info(fmt.Sprintf("WAL client stream %s: replication session established", s.streamID))
+		scoped.Log(ctx).Info("WAL client stream replication session established")
 	}
 
 	// 3. Concurrently receive Acks while replaying and sending newly appended records.
@@ -1258,19 +1325,75 @@ func (s *streamImpl) connectAndHello(ctx context.Context, client pb.WalBufferCli
 	return stream, helloAck, nil
 }
 
+// releaseLostLock ends the Append stream cleanly so the buffer releases the
+// writer lock this session was just granted, waiting at most releaseTimeout
+// or until Close is called.
+func (s *streamImpl) releaseLostLock(ctx context.Context, cancel context.CancelFunc, stream pb.WalBuffer_AppendClient) {
+	timeout := s.releaseTimeout
+	if timeout <= 0 {
+		timeout = releaseTimeout
+	}
+	releaseTimer := time.AfterFunc(timeout, cancel)
+	defer releaseTimer.Stop()
+	done := make(chan struct{})
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-s.closing:
+			cancel()
+		case <-done:
+		}
+	}()
+	defer func() {
+		close(done)
+		<-watchDone
+	}()
+	if err := stream.CloseSend(); err != nil {
+		scoped.Log(ctx).Info("failed to half-close Append stream after writer lock loss", "err", err)
+		return
+	}
+	// Discard every message the server sends (for example late Acks) until the
+	// stream ends: the handle is already in stateLockLost and must not apply
+	// server watermarks or wake waiters with success.
+	for {
+		if _, err := stream.Recv(); err != nil {
+			if !errors.Is(err, io.EOF) {
+				scoped.Log(ctx).Info("Append stream did not end cleanly after writer lock loss", "err", err)
+			}
+			return
+		}
+	}
+}
+
 func (s *streamImpl) handleHelloAck(ctx context.Context, helloAck *pb.HelloAck) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	// A handle that has been ready held the writer lock, so every new session
+	// re-verifies the server's head (HelloAck.Resumed reflects only the server's
+	// view of who holds the lock, not whether another client wrote before a lost
+	// HelloAck). Staying in stateReverifying across failed sessions ensures the
+	// check runs on the next session too.
+	if _, ready := s.state.(stateReady); ready {
+		s.setStateLocked(stateReverifying{})
+	}
+	_, reverifying := s.state.(stateReverifying)
+
 	witnessHead := helloAck.WitnessAckedStreamSeq
 	scoped.Log(ctx).Info("WAL client stream HelloAck received",
-		"witnessWatermark", witnessHead, "s3Watermark", helloAck.S3AckedStreamSeq, "localHead", s.localSeq)
+		"witnessWatermark", witnessHead, "s3Watermark", helloAck.S3AckedStreamSeq, "localHead", s.localSeq, "resumed", helloAck.Resumed)
+	// Skip the head comparison when witnessHead == 0: the server holds no
+	// committed records, so no other client has written to the stream.
 	if witnessHead > s.localSeq {
+		if reverifying {
+			return s.setLockLostLocked(ctx)
+		}
 		scoped.Log(ctx).Info("buffer witness watermark is ahead of local stream head; continuing sequence numbering from buffer head",
 			"witnessWatermark", witnessHead, "localHead", s.localSeq)
 		s.localSeq = witnessHead
-	} else if witnessHead > 0 && s.localSeq > witnessHead {
-		// Local history has records above the buffer's witness watermark.
+	} else if witnessHead > 0 && (s.localSeq > witnessHead || (reverifying && s.localSeq == witnessHead)) {
+		// Local history has records at or above the buffer's witness watermark.
 		// Check if local record at witnessHead matches the authoritative buffer record.
 		s.retainedMu.RLock()
 		var localRecAtHead *wal.ClientRecord
@@ -1282,6 +1405,10 @@ func (s *streamImpl) handleHelloAck(ctx context.Context, helloAck *pb.HelloAck) 
 		}
 		s.retainedMu.RUnlock()
 
+		// Skip the head comparison when the record at witnessHead is no longer
+		// retained: records are evicted only after permanent acknowledgement, and
+		// any later holder starts at the server's head, so a write by another
+		// client would appear as witnessHead > s.localSeq above.
 		if localRecAtHead != nil {
 			// Query buffer for record at witnessHead.
 			// Release s.mu while tailing buffer to avoid blocking callers/cond.
@@ -1305,8 +1432,11 @@ func (s *streamImpl) handleHelloAck(ctx context.Context, helloAck *pb.HelloAck) 
 				return fmt.Errorf("record at witness head %d not found in buffer stream tail", witnessHead)
 			}
 
-			// Only discard if buffer returns a record at witnessHead and its content differs
+			// Only diverge if buffer returns a record at witnessHead and its content differs
 			if !bytes.Equal(localRecAtHead.Payload, bufferPayload) {
+				if reverifying {
+					return s.setLockLostLocked(ctx)
+				}
 				// 1. Order on-disk truncate before the memory mutation so that a failure
 				// leaves memory and disk consistent, allowing divergence to be re-detected on retry.
 				if s.store != nil {
