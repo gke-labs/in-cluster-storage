@@ -18,10 +18,12 @@ package buffer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -116,6 +118,50 @@ func dialTestServer(t *testing.T, backend objectstore.Backend, dataDir string) (
 	return server, address, pb.NewWalBufferClient(connection)
 }
 
+// closeSessionCleanly half-closes the Append stream and drains until the server
+// finishes the RPC (io.EOF) so detachSession has completed before returning.
+func closeSessionCleanly(t *testing.T, clientSession *session) {
+	t.Helper()
+	if err := clientSession.stream.CloseSend(); err != nil {
+		t.Fatalf("CloseSend failed: %v", err)
+	}
+	for {
+		_, err := clientSession.stream.Recv()
+		if errors.Is(err, io.EOF) {
+			return
+		}
+		if err != nil {
+			t.Fatalf("Recv until EOF failed: %v", err)
+		}
+	}
+}
+
+// waitForStreamIdle waits until streamID has no attached Append handlers,
+// forwarder waiters, or in-flight commits so idle eviction can remove its streamState.
+func waitForStreamIdle(t *testing.T, server *Server, streamID uuid.UUID) {
+	t.Helper()
+	server.mu.RLock()
+	state := server.streams[streamID.String()]
+	server.mu.RUnlock()
+	if state == nil {
+		return
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		state.mu.Lock()
+		attachments, waiters, inFlight := state.attachments, state.waiters, state.inFlight
+		state.mu.Unlock()
+		if attachments == 0 && waiters == 0 && inFlight == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for stream %s to become idle (attachments=%d, waiters=%d, inFlight=%d)",
+				streamID, attachments, waiters, inFlight)
+		}
+		runtime.Gosched()
+	}
+}
+
 // sendHello performs a short-lived Hello handshake via openSession and closes the session.
 func sendHello(t *testing.T, ctx context.Context, address string, streamID uuid.UUID) (*pb.HelloAck, error) {
 	t.Helper()
@@ -123,6 +169,9 @@ func sendHello(t *testing.T, ctx context.Context, address string, streamID uuid.
 	defer cancel()
 	sess, helloAck, err := openSession(sessionCtx, t, address, streamID, 0)
 	if sess != nil {
+		if err == nil {
+			closeSessionCleanly(t, sess)
+		}
 		sess.close(t)
 	}
 	return helloAck, err
@@ -152,6 +201,7 @@ func appendSequences(t *testing.T, ctx context.Context, address string, streamID
 			ack = message.GetAck()
 		}
 	}
+	closeSessionCleanly(t, sess)
 }
 
 // assertHelloAck verifies that err is nil and helloAck carries the expected watermarks.
@@ -311,6 +361,7 @@ func TestStreamListing_ListedStreamSurvivesEvictionAndOutage(t *testing.T) {
 	assertTailSequences(t, tailStream, 1, 2)
 
 	// Two passes clear sealedSinceLastPass and evict both idle writers.
+	waitForStreamIdle(t, server, streamID)
 	server.streamStore.checkSealsAndGC(ctx)
 	server.streamStore.checkSealsAndGC(ctx)
 	if server.streamStore.getStream(streamID) != nil || server.streamStore.getStream(otherStreamID) != nil {
@@ -385,6 +436,7 @@ func TestStreamListing_FailedLoadDoesNotUploadWithoutRecording(t *testing.T) {
 		t.Fatalf("SealStream failed: %v", err)
 	}
 
+	waitForStreamIdle(t, server, streamID)
 	server.streamStore.checkSealsAndGC(ctx)
 	server.streamStore.checkSealsAndGC(ctx)
 	if server.streamStore.getStream(streamID) != nil || server.StreamCount() != 0 {
