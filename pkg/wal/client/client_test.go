@@ -30,13 +30,17 @@ import (
 	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/inmemorystorage"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer/buffertest"
 	"github.com/google/uuid"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 type testServerHandle struct {
@@ -2055,6 +2059,7 @@ func TestStreamState_ClosedIsTerminal(t *testing.T) {
 		stateVerifying{},
 		stateReady{},
 		stateDegraded{err: &DegradedError{Cause: errors.New("other")}, truncateSeq: 1},
+		stateRefused{err: errors.New("refused")},
 		stateClosed{},
 	} {
 		if previous := stream.setStateLocked(next); previous != closedState {
@@ -2063,6 +2068,43 @@ func TestStreamState_ClosedIsTerminal(t *testing.T) {
 		if stream.state != closedState {
 			t.Fatalf("setStateLocked(%T): expected state to stay %+v, got %+v", next, closedState, stream.state)
 		}
+	}
+}
+
+func TestStreamState_RefusedIsTerminalUntilClose(t *testing.T) {
+	stream := &streamImpl{state: stateReady{}, cancelCtx: t.Context()}
+	waiter := &syncWaiter{seq: 1, level: Witness, done: make(chan error, 1)}
+	stream.waiters = []*syncWaiter{waiter}
+
+	stream.failRefused(status.Error(codes.InvalidArgument, "gap"))
+	if err := <-waiter.done; status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("pending waiter error = %v (code %v), want InvalidArgument", err, status.Code(err))
+	}
+
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
+	refusedState := stream.state
+
+	for _, next := range []streamState{
+		stateConnecting{},
+		stateVerifying{},
+		stateReady{},
+		stateDegraded{err: &DegradedError{Cause: errors.New("other")}, truncateSeq: 1},
+		stateRefused{err: errors.New("other")},
+	} {
+		if previous := stream.setStateLocked(next); previous != refusedState {
+			t.Fatalf("setStateLocked(%T): expected previous state %+v, got %+v", next, refusedState, previous)
+		}
+		if stream.state != refusedState {
+			t.Fatalf("setStateLocked(%T): expected state to stay %+v, got %+v", next, refusedState, stream.state)
+		}
+	}
+
+	if previous := stream.setStateLocked(stateClosed{}); previous != refusedState {
+		t.Fatalf("setStateLocked(stateClosed): expected previous state %+v, got %+v", refusedState, previous)
+	}
+	if stream.state != (stateClosed{}) {
+		t.Fatalf("setStateLocked(stateClosed): expected stateClosed, got %+v", stream.state)
 	}
 }
 
@@ -2192,5 +2234,107 @@ func TestAppendWaitsWhileVerifying(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatalf("timed out waiting for Append to complete after handshake: %v", ctx.Err())
+	}
+}
+
+func TestSequenceGapRefusalIsTerminal(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	recorder := startRecordingBuffer(t)
+	streamID := uuid.New()
+	clientDir := t.TempDir()
+
+	store, _, err := wal.NewClientSegmentStore(clientDir, fmt.Sprintf("stream-%s", streamID.String()), 16*1024*1024)
+	if err != nil {
+		t.Fatalf("NewClientSegmentStore failed: %v", err)
+	}
+	payload := make([]byte, 64*1024)
+	// Exceed the HTTP/2 and bufconn buffers so stream.Send hits io.EOF
+	// after the server refuses sequence 5 and ends the stream.
+	for sequence := uint64(5); sequence < 105; sequence++ {
+		if err := store.Append(&wal.ClientRecord{StreamID: streamID, StreamSeq: sequence, Payload: payload}); err != nil {
+			t.Fatalf("store.Append(%d) failed: %v", sequence, err)
+		}
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("store.Close failed: %v", err)
+	}
+
+	gapStream, err := Open(ctx, clientDir, streamID, "passthrough://bufnet",
+		WithDialOptions(recorder.dialOptions...), WithClientID("gap-client"), WithoutFsync())
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := gapStream.Close(); err != nil {
+			t.Errorf("gapStream.Close failed: %v", err)
+		}
+	})
+	healthyStream := openTestStream(t, uuid.New(), recorder.dialOptions, WithClientID("healthy-client"))
+
+	waitError := gapStream.Wait(ctx, 5, Witness, false)
+	if status.Code(waitError) != codes.InvalidArgument || !strings.Contains(waitError.Error(), "sequence gap: expected 1, got 5") {
+		t.Fatalf("Wait(Witness) error = %v (code %v), want InvalidArgument sequence gap: expected 1, got 5", waitError, status.Code(waitError))
+	}
+	if _, appendError := gapStream.Append(ctx, []byte("after-refusal")); status.Code(appendError) != codes.InvalidArgument || !strings.Contains(appendError.Error(), "sequence gap") {
+		t.Fatalf("Append after refusal = %v (code %v), want InvalidArgument sequence gap", appendError, status.Code(appendError))
+	}
+	if flushError := gapStream.Flush(ctx); status.Code(flushError) != codes.InvalidArgument {
+		t.Fatalf("Flush after refusal = %v (code %v), want InvalidArgument", flushError, status.Code(flushError))
+	}
+	if degraded := gapStream.Degraded(); degraded != nil {
+		t.Fatalf("Degraded after refusal = %v, want nil", degraded)
+	}
+
+	select {
+	case <-gapStream.(*streamImpl).replicationDone:
+	case <-ctx.Done():
+		t.Fatalf("replication loop did not exit after terminal refusal: %v", ctx.Err())
+	}
+	select {
+	case <-recorder.sessionEnded:
+	case <-ctx.Done():
+		t.Fatalf("server session did not end after terminal refusal: %v", ctx.Err())
+	}
+	if sessions := recorder.helloCount("gap-client"); sessions != 1 {
+		t.Fatalf("server saw %d sessions from gap-client, want 1", sessions)
+	}
+
+	appendAndWaitWitness(t, healthyStream, "healthy-1")
+	appendAndWaitWitness(t, healthyStream, "healthy-2")
+}
+
+func TestRetryableRefusalsReconnectAndCommit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	bufferTest, _ := buffertest.Start(ctx, t)
+	var sessionNumber atomic.Int32
+	_, dialOptions := serveAppendFunc(t, func(stream pb.WalBuffer_AppendServer) error {
+		switch sessionNumber.Add(1) {
+		case 1:
+			if err := sendHelloAck(stream); err != nil {
+				return err
+			}
+			if _, err := stream.Recv(); err != nil {
+				return err
+			}
+			return status.Error(codes.Internal, "commit failed")
+		case 2:
+			_, _ = stream.Recv()
+			return grpcutil.ResendStatus("busy", 10*time.Millisecond)
+		case 3:
+			_, _ = stream.Recv()
+			return status.Error(codes.Unavailable, "server shutting down")
+		default:
+			return bufferTest.Server.Append(stream)
+		}
+	})
+
+	stream := openTestStream(t, uuid.New(), dialOptions, WithClientID("retry-client"))
+	appendAndWaitWitness(t, stream, "survives-retries")
+	if got := sessionNumber.Load(); got != 4 {
+		t.Fatalf("server saw %d sessions, want 4", got)
 	}
 }
