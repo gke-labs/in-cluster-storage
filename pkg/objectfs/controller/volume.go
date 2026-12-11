@@ -6630,6 +6630,14 @@ func (v *Volume) openBarrier(ctx context.Context, inodeID uint64) error {
 
 	barrierStartTime := time.Now()
 	var waitReason string
+	barrierTimeoutError := func(reason string) error {
+		if ctx.Err() != nil {
+			return fmt.Errorf("open barrier waiting on %s: %w", reason, ctx.Err())
+		}
+		elapsed := time.Since(barrierStartTime)
+		scoped.Log(ctx).Info("open barrier timed out", "volume", v.volumeID, "inode", inodeID, "elapsed", elapsed, "reason", reason)
+		return fmt.Errorf("open barrier timed out after %v waiting on %s", elapsed, reason)
+	}
 
 	for {
 		if deg := v.Degraded(); deg != nil {
@@ -6643,8 +6651,7 @@ func (v *Volume) openBarrier(ctx context.Context, inodeID uint64) error {
 			if reason == "" {
 				reason = "context_timeout"
 			}
-			klog.Warningf("ObjectFS volume %s inode %d open barrier timed out after %v waiting on %s", v.volumeID, inodeID, time.Since(barrierStartTime), reason)
-			return syscall.EIO
+			return barrierTimeoutError(reason)
 		}
 
 		hasStaged := len(v.stagedChunks[inodeID]) > 0
@@ -6687,15 +6694,17 @@ func (v *Volume) openBarrier(ctx context.Context, inodeID uint64) error {
 		waitReason = "staged_inode_sync"
 		_, err := v.syncInodesLocked(barrierCtx, map[uint64]struct{}{inodeID: {}}, trigger)
 		if err != nil {
-			klog.Warningf("ObjectFS volume %s inode %d open barrier sync failed after %v: %v", v.volumeID, inodeID, time.Since(barrierStartTime), err)
-			return syscall.EIO
+			if ctx.Err() == nil && errors.Is(barrierCtx.Err(), context.DeadlineExceeded) && errors.Is(err, context.DeadlineExceeded) {
+				return barrierTimeoutError(waitReason)
+			}
+			scoped.Log(ctx).Error(err, "open barrier sync failed", "volume", v.volumeID, "inode", inodeID, "elapsed", time.Since(barrierStartTime))
+			return fmt.Errorf("open barrier sync failed: %w", err)
 		}
 		if deg := v.Degraded(); deg != nil {
 			return syscall.EIO
 		}
 		if barrierCtx.Err() != nil {
-			klog.Warningf("ObjectFS volume %s inode %d open barrier timed out after %v waiting on %s", v.volumeID, inodeID, time.Since(barrierStartTime), waitReason)
-			return syscall.EIO
+			return barrierTimeoutError(waitReason)
 		}
 		klog.Infof("ObjectFS volume %s inode %d open barrier satisfied in %v (executed %s)", v.volumeID, inodeID, time.Since(barrierStartTime), waitReason)
 		return nil

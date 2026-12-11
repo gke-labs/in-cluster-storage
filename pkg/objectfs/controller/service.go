@@ -1442,6 +1442,9 @@ func (s *Server) Open(ctx context.Context, req *pb.OpenRequest) (*pb.OpenRespons
 		func(volume *Volume) (*pb.OpenResponse, error) {
 			fh, attr, pos, err := volume.Open(ctx, req.GetInode(), req.GetFlags())
 			if err != nil {
+				if rpcErr := checkRPCErr(err); rpcErr != nil {
+					return nil, rpcErr
+				}
 				return &pb.OpenResponse{Error: volErrToSyscall(err)}, nil
 			}
 			return &pb.OpenResponse{Fh: fh, Attr: attr, StreamPosition: pos}, nil
