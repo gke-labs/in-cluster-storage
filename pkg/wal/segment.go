@@ -510,10 +510,13 @@ type LogSegmentStore struct {
 	filePrefix        string
 	acceptUnversioned bool
 	noFsync           bool
+	syncFile          func(*os.File) error
+	writeFile         func(*os.File, []byte) (int, error)
 
-	activeFile *os.File
-	activeMeta *SegmentMeta
-	segments   []*SegmentMeta
+	activeFile  *os.File
+	activeMeta  *SegmentMeta
+	segments    []*SegmentMeta
+	rollbackErr error
 }
 
 // NewLogSegmentStore initializes or reopens a log segment store with a fixed prefix.
@@ -582,14 +585,53 @@ func (s *LogSegmentStore) segmentFilename(firstPos uint64) string {
 }
 
 // AppendBatch writes a slice of LogRecords in a batch with a single fsync.
+// If any rotation, write, or sync fails, it removes newly created segments and
+// truncates the prior active segment back to its pre-batch size so no
+// unacknowledged records remain on disk.
 func (s *LogSegmentStore) AppendBatch(records []*LogRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.rollbackErr != nil {
+		return fmt.Errorf("log segment store refused append after failed rollback: %w", s.rollbackErr)
+	}
 	if len(records) == 0 {
 		return nil
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	previousSegmentsCount := len(s.segments)
+	var previousMeta *SegmentMeta
+	var previousSnapshot SegmentMeta
+	if s.activeFile != nil {
+		previousMeta = s.activeMeta
+		previousSnapshot = *s.activeMeta
+	}
 
+	if err := s.appendBatchLocked(records); err != nil {
+		rollbackErr := s.rollbackBatchLocked(previousSegmentsCount, previousMeta, previousSnapshot)
+		if rollbackErr != nil {
+			s.rollbackErr = rollbackErr
+		}
+		return errors.Join(err, rollbackErr)
+	}
+	return nil
+}
+
+func (s *LogSegmentStore) syncSegmentFile(file *os.File) error {
+	if s.syncFile != nil {
+		return s.syncFile(file)
+	}
+	return file.Sync()
+}
+
+func (s *LogSegmentStore) writeSegmentFile(file *os.File, data []byte) (int, error) {
+	if s.writeFile != nil {
+		return s.writeFile(file, data)
+	}
+	return file.Write(data)
+}
+
+func (s *LogSegmentStore) appendBatchLocked(records []*LogRecord) error {
 	for _, rec := range records {
 		encoded := rec.Encode()
 		recordLen := int64(len(encoded))
@@ -600,7 +642,7 @@ func (s *LogSegmentStore) AppendBatch(records []*LogRecord) error {
 			}
 		}
 
-		if _, err := s.activeFile.Write(encoded); err != nil {
+		if _, err := s.writeSegmentFile(s.activeFile, encoded); err != nil {
 			return fmt.Errorf("failed writing to segment file %s: %w", s.activeMeta.Path, err)
 		}
 
@@ -613,7 +655,7 @@ func (s *LogSegmentStore) AppendBatch(records []*LogRecord) error {
 	}
 
 	if s.activeFile != nil && !s.noFsync {
-		if err := s.activeFile.Sync(); err != nil {
+		if err := s.syncSegmentFile(s.activeFile); err != nil {
 			return fmt.Errorf("failed syncing segment file %s: %w", s.activeMeta.Path, err)
 		}
 	}
@@ -621,9 +663,68 @@ func (s *LogSegmentStore) AppendBatch(records []*LogRecord) error {
 	return nil
 }
 
+func (s *LogSegmentStore) rollbackBatchLocked(previousSegmentsCount int, previousMeta *SegmentMeta, previousSnapshot SegmentMeta) error {
+	var rollbackErrors []error
+
+	if s.activeFile != nil {
+		if err := s.activeFile.Close(); err != nil {
+			rollbackErrors = append(rollbackErrors, fmt.Errorf("failed to close active segment: %w", err))
+		}
+		s.activeFile = nil
+	}
+
+	for _, segment := range s.segments[previousSegmentsCount:] {
+		if err := os.Remove(segment.Path); err != nil && !os.IsNotExist(err) {
+			rollbackErrors = append(rollbackErrors, fmt.Errorf("failed to remove rolled-back segment %s: %w", segment.Path, err))
+		}
+	}
+	s.segments = s.segments[:previousSegmentsCount]
+
+	if previousMeta != nil {
+		if err := s.truncateSegmentFile(previousMeta.Path, previousSnapshot.Size); err != nil {
+			rollbackErrors = append(rollbackErrors, err)
+		} else {
+			previousMeta.LastSeq = previousSnapshot.LastSeq
+			previousMeta.Size = previousSnapshot.Size
+			previousMeta.RecordCount = previousSnapshot.RecordCount
+		}
+	}
+
+	s.activeMeta = nil
+	return errors.Join(rollbackErrors...)
+}
+
+func (s *LogSegmentStore) truncateSegmentFile(path string, size int64) (err error) {
+	file, err := os.OpenFile(path, os.O_WRONLY, 0644)
+	if err != nil {
+		return fmt.Errorf("failed to open segment %s for rollback: %w", path, err)
+	}
+	defer errutil.CloseWithErr(file, &err)
+
+	currentSize, err := file.Seek(0, io.SeekEnd)
+	if err != nil {
+		return fmt.Errorf("failed to seek segment %s for rollback: %w", path, err)
+	}
+	if currentSize < size {
+		return fmt.Errorf("segment %s size %d is shorter than rollback size %d", path, currentSize, size)
+	}
+	if currentSize == size {
+		return nil
+	}
+	if err := file.Truncate(size); err != nil {
+		return fmt.Errorf("failed to truncate segment %s to %d: %w", path, size, err)
+	}
+	if !s.noFsync {
+		if err := s.syncSegmentFile(file); err != nil {
+			return fmt.Errorf("failed to sync truncated segment %s: %w", path, err)
+		}
+	}
+	return nil
+}
+
 func (s *LogSegmentStore) rotateLocked(firstPos uint64) error {
 	if s.activeFile != nil {
-		syncErr := s.activeFile.Sync()
+		syncErr := s.syncSegmentFile(s.activeFile)
 		closeErr := s.activeFile.Close()
 		s.activeFile = nil
 		if err := errors.Join(syncErr, closeErr); err != nil {

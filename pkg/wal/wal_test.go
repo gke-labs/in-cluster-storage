@@ -18,6 +18,7 @@ package wal
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -397,5 +398,280 @@ func TestParseAndFormatStreamPath(t *testing.T) {
 	}
 	if _, _, _, err := ParseStreamPath("streams/wal/from00000000000000000001-to00000000000000000100.wal"); err == nil {
 		t.Fatalf("expected error on streams/wal sealed stream path")
+	}
+}
+
+func TestLogSegmentStoreAppendBatchRollbackOnSyncFailure(t *testing.T) {
+	directory := t.TempDir()
+	store, _, err := NewLogSegmentStore(directory, "log", 120)
+	if err != nil {
+		t.Fatalf("NewLogSegmentStore failed: %v", err)
+	}
+	defer func() {
+		if closeErr := store.Close(); closeErr != nil {
+			t.Errorf("store.Close failed: %v", closeErr)
+		}
+	}()
+
+	streamID := uuid.New()
+	if err := store.AppendBatch([]*LogRecord{{Position: 1, StreamID: streamID, StreamSeq: 1, Payload: []byte("A1")}}); err != nil {
+		t.Fatalf("initial AppendBatch failed: %v", err)
+	}
+	preBatchSize := store.segments[0].Size
+
+	// Fail final fsync on the newly rotated segment after writing position 2 into segment 1
+	// and position 3 into segment 3.
+	syncFailure := errors.New("injected fsync failure")
+	failedRotationSync := false
+	rollbackTruncateSynced := false
+	store.syncFile = func(file *os.File) error {
+		if strings.HasSuffix(file.Name(), "log-0000000000000000003.wal") {
+			failedRotationSync = true
+			return syncFailure
+		}
+		if failedRotationSync && strings.HasSuffix(file.Name(), "log-0000000000000000001.wal") {
+			info, statErr := file.Stat()
+			if statErr != nil {
+				return statErr
+			}
+			if info.Size() != preBatchSize {
+				t.Errorf("rollback sync saw size %d, want %d", info.Size(), preBatchSize)
+			}
+			rollbackTruncateSynced = true
+		}
+		return file.Sync()
+	}
+
+	err = store.AppendBatch([]*LogRecord{
+		{Position: 2, StreamID: streamID, StreamSeq: 2, Payload: []byte("B1")},
+		{Position: 3, StreamID: streamID, StreamSeq: 3, Payload: []byte("B2")},
+	})
+	if !errors.Is(err, syncFailure) {
+		t.Fatalf("expected injected fsync error, got %v", err)
+	}
+	if !rollbackTruncateSynced {
+		t.Fatalf("expected fsync on truncated segment during rollback")
+	}
+	if len(store.segments) != 1 || store.segments[0].LastSeq != 1 || store.segments[0].Size != preBatchSize || store.segments[0].RecordCount != 1 {
+		t.Fatalf("segment metadata after rollback = %+v, want LastSeq=1 Size=%d RecordCount=1", store.segments[0], preBatchSize)
+	}
+
+	var livePositions []uint64
+	if err := store.ReadFrom(1, func(record *LogRecord) error {
+		livePositions = append(livePositions, record.Position)
+		return nil
+	}); err != nil {
+		t.Fatalf("ReadFrom failed: %v", err)
+	}
+	if len(livePositions) != 1 || livePositions[0] != 1 {
+		t.Fatalf("live ReadFrom positions = %v, want [1]", livePositions)
+	}
+
+	reopened, recovered, err := NewLogSegmentStore(directory, "log", 120)
+	if err != nil {
+		t.Fatalf("reopen NewLogSegmentStore failed: %v", err)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatalf("reopened.Close failed: %v", err)
+	}
+	if len(recovered) != 1 || recovered[0].Position != 1 {
+		t.Fatalf("recovered records = %v, want only position 1", recovered)
+	}
+}
+
+func TestLogSegmentStoreRollbackRestoresMetadataAndClearsActiveMeta(t *testing.T) {
+	directory := t.TempDir()
+	store, _, err := NewLogSegmentStore(directory, "log", 1024)
+	if err != nil {
+		t.Fatalf("NewLogSegmentStore failed: %v", err)
+	}
+	defer func() {
+		if closeErr := store.Close(); closeErr != nil {
+			t.Errorf("store.Close failed: %v", closeErr)
+		}
+	}()
+
+	streamID := uuid.New()
+	if err := store.AppendBatch([]*LogRecord{{Position: 1, StreamID: streamID, StreamSeq: 1, Payload: []byte("A1")}}); err != nil {
+		t.Fatalf("initial AppendBatch failed: %v", err)
+	}
+	segmentPath := store.segments[0].Path
+	preBatchSize := store.segments[0].Size
+
+	// Fail final fsync on segment 1 without rotating so activeMeta pointed to segment 1.
+	syncFailure := errors.New("injected fsync failure")
+	syncCalls := 0
+	store.syncFile = func(file *os.File) error {
+		syncCalls++
+		if syncCalls == 1 {
+			return syncFailure
+		}
+		return file.Sync()
+	}
+
+	err = store.AppendBatch([]*LogRecord{{Position: 2, StreamID: streamID, StreamSeq: 2, Payload: []byte("B1")}})
+	if !errors.Is(err, syncFailure) {
+		t.Fatalf("expected injected fsync error, got %v", err)
+	}
+	if syncCalls != 2 {
+		t.Fatalf("expected 2 sync calls (failed batch + rollback truncate), got %d", syncCalls)
+	}
+	if store.segments[0].LastSeq != 1 || store.segments[0].Size != preBatchSize || store.segments[0].RecordCount != 1 {
+		t.Fatalf("segment metadata = %+v, want LastSeq=1 Size=%d RecordCount=1", store.segments[0], preBatchSize)
+	}
+
+	// Both LastSeq restoration and activeMeta == nil are required for flushed segment 1 to be GC'd.
+	if err := store.DeleteSegmentsThrough(1, 0); err != nil {
+		t.Fatalf("DeleteSegmentsThrough failed: %v", err)
+	}
+	if len(store.segments) != 0 {
+		t.Fatalf("expected flushed segment to be deleted after rollback, remaining=%d", len(store.segments))
+	}
+	if _, err := os.Stat(segmentPath); !os.IsNotExist(err) {
+		t.Fatalf("expected %s to be removed, stat err=%v", segmentPath, err)
+	}
+}
+
+func TestLogSegmentStoreFailedRollbackHaltsAppends(t *testing.T) {
+	syncFailure := errors.New("injected batch sync failure")
+	rollbackSyncFailure := errors.New("injected rollback sync failure")
+
+	cases := []struct {
+		name              string
+		setupHook         func(t *testing.T, store *LogSegmentStore, segmentPath string, preBatchSize int64)
+		wantRollbackError string
+	}{
+		{
+			name: "rollback_sync_failure",
+			setupHook: func(t *testing.T, store *LogSegmentStore, _ string, _ int64) {
+				calls := 0
+				store.syncFile = func(*os.File) error {
+					calls++
+					if calls == 1 {
+						return syncFailure
+					}
+					return rollbackSyncFailure
+				}
+			},
+			wantRollbackError: rollbackSyncFailure.Error(),
+		},
+		{
+			name: "missing_segment",
+			setupHook: func(t *testing.T, store *LogSegmentStore, segmentPath string, _ int64) {
+				store.syncFile = func(*os.File) error {
+					if err := os.Remove(segmentPath); err != nil {
+						t.Errorf("remove segment failed: %v", err)
+					}
+					return syncFailure
+				}
+			},
+			wantRollbackError: "failed to open segment",
+		},
+		{
+			name: "short_segment",
+			setupHook: func(t *testing.T, store *LogSegmentStore, segmentPath string, preBatchSize int64) {
+				store.syncFile = func(*os.File) error {
+					if err := os.Truncate(segmentPath, preBatchSize-1); err != nil {
+						t.Errorf("truncate segment failed: %v", err)
+					}
+					return syncFailure
+				}
+			},
+			wantRollbackError: "shorter than rollback size",
+		},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			store, _, err := NewLogSegmentStore(t.TempDir(), "log", 1024)
+			if err != nil {
+				t.Fatalf("NewLogSegmentStore failed: %v", err)
+			}
+			defer func() {
+				if closeErr := store.Close(); closeErr != nil {
+					t.Errorf("store.Close failed: %v", closeErr)
+				}
+			}()
+
+			streamID := uuid.New()
+			if err := store.AppendBatch([]*LogRecord{{Position: 1, StreamID: streamID, StreamSeq: 1, Payload: []byte("A1")}}); err != nil {
+				t.Fatalf("initial AppendBatch failed: %v", err)
+			}
+			testCase.setupHook(t, store, store.segments[0].Path, store.segments[0].Size)
+
+			err = store.AppendBatch([]*LogRecord{{Position: 2, StreamID: streamID, StreamSeq: 2, Payload: []byte("B1")}})
+			if !errors.Is(err, syncFailure) || !strings.Contains(err.Error(), testCase.wantRollbackError) {
+				t.Fatalf("AppendBatch err = %v, want both %v and %q", err, syncFailure, testCase.wantRollbackError)
+			}
+
+			store.syncFile = nil
+			for _, position := range []uint64{3, 4} {
+				laterErr := store.AppendBatch([]*LogRecord{{Position: position, StreamID: streamID, StreamSeq: position, Payload: []byte("C")}})
+				if laterErr == nil || !strings.Contains(laterErr.Error(), "failed rollback") || !strings.Contains(laterErr.Error(), testCase.wantRollbackError) {
+					t.Fatalf("later AppendBatch(%d) err = %v, want failed rollback naming %q", position, laterErr, testCase.wantRollbackError)
+				}
+			}
+		})
+	}
+}
+
+func TestLogSegmentStorePartialWritePreservesLaterAcknowledgedBatch(t *testing.T) {
+	directory := t.TempDir()
+	store, _, err := NewLogSegmentStore(directory, "log", 1024)
+	if err != nil {
+		t.Fatalf("NewLogSegmentStore failed: %v", err)
+	}
+	defer func() {
+		if closeErr := store.Close(); closeErr != nil {
+			t.Errorf("store.Close failed: %v", closeErr)
+		}
+	}()
+
+	streamID := uuid.New()
+	if err := store.AppendBatch([]*LogRecord{{Position: 1, StreamID: streamID, StreamSeq: 1, Payload: []byte("A1")}}); err != nil {
+		t.Fatalf("initial AppendBatch failed: %v", err)
+	}
+
+	writeFailure := errors.New("injected partial write failure")
+	store.writeFile = func(file *os.File, data []byte) (int, error) {
+		written, partialErr := file.Write(data[:10])
+		if partialErr != nil {
+			return written, partialErr
+		}
+		return written, writeFailure
+	}
+	if err := store.AppendBatch([]*LogRecord{{Position: 2, StreamID: streamID, StreamSeq: 2, Payload: []byte("B1")}}); !errors.Is(err, writeFailure) {
+		t.Fatalf("expected injected write failure, got %v", err)
+	}
+
+	store.writeFile = nil
+	if err := store.AppendBatch([]*LogRecord{{Position: 3, StreamID: streamID, StreamSeq: 3, Payload: []byte("C1")}}); err != nil {
+		t.Fatalf("subsequent AppendBatch failed: %v", err)
+	}
+
+	var livePositions []uint64
+	if err := store.ReadFrom(1, func(record *LogRecord) error {
+		livePositions = append(livePositions, record.Position)
+		return nil
+	}); err != nil {
+		t.Fatalf("ReadFrom failed: %v", err)
+	}
+	if len(livePositions) != 2 || livePositions[0] != 1 || livePositions[1] != 3 {
+		t.Fatalf("live ReadFrom positions = %v, want [1 3]", livePositions)
+	}
+
+	reopened, recovered, err := NewLogSegmentStore(directory, "log", 1024)
+	if err != nil {
+		t.Fatalf("reopen NewLogSegmentStore failed: %v", err)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatalf("reopened.Close failed: %v", err)
+	}
+	if len(recovered) != 2 || recovered[0].Position != 1 || recovered[1].Position != 3 {
+		t.Fatalf("recovered records = %v, want positions [1 3]", recovered)
+	}
+	matches, err := filepath.Glob(filepath.Join(directory, "*.recover"))
+	if err != nil || len(matches) != 0 {
+		t.Fatalf("unexpected recovery backup files = %v, err=%v", matches, err)
 	}
 }
