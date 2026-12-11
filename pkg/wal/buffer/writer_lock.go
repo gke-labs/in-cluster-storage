@@ -151,7 +151,7 @@ func (s *diskWriterLockStore) remove(streamID uuid.UUID) error {
 // holderFile tracks what one stream's writer lock holder file is known to contain, so the
 // file is read once after the stream state is created and written only when the holder changes.
 type holderFile struct {
-	// mu serialises attaching sessions and clean-release removals of one stream and guards
+	// mu serialises attaching sessions and holder removals of one stream and guards
 	// the fields below. It is held across the file I/O.
 	// Lock order: holderFile.mu, then Server.mu, then streamState.mu.
 	mu sync.Mutex
@@ -211,15 +211,4 @@ func (f *holderFile) clearLocked(store writerLockStore, streamID uuid.UUID) erro
 	f.saveFailed = false
 	f.contents = ""
 	return nil
-}
-
-// contentsKnown reports whether the holder file contents in memory are known to match disk.
-// It never blocks (it is called with Server.mu held): TryLock returns false if it cannot lock,
-// otherwise returns !saveFailed.
-func (f *holderFile) contentsKnown() bool {
-	if !f.mu.TryLock() {
-		return false
-	}
-	defer f.mu.Unlock()
-	return !f.saveFailed
 }

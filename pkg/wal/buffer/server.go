@@ -296,6 +296,10 @@ type Server struct {
 	// clock provides time operations for lock grace periods.
 	clock Clock
 
+	// startedAt records when this server became ready to serve sessions.
+	// A holder loaded from disk after a restart gets one grace period counted from startedAt.
+	startedAt time.Time
+
 	// holderStore persists and loads stream writer lock holders.
 	holderStore writerLockStore
 
@@ -585,6 +589,8 @@ func NewServer(ctx context.Context, cfg ServerConfig) (server *Server, err error
 
 	s.checkAggregatedSegmentGC(ctx)
 
+	s.startedAt = s.clock.Now()
+
 	// Start background group commit worker without inheriting any startup span.
 	s.groupCommitWg.Add(1)
 	s.activeLoops.Add(1)
@@ -734,35 +740,81 @@ func (s *Server) StreamCount() int {
 }
 
 func (s *Server) evictIdleStreams() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	for sid, st := range s.streams {
-		st.mu.Lock()
-		inGrace := st.holder != "" && s.writerLockGrace > 0 && !st.lastSessionEnd.IsZero() && s.clock.Now().Before(st.lastSessionEnd.Add(s.writerLockGrace))
-		// The state must not be evicted if the holder file's last save failed or if an attach
-		// is currently in progress: the knowledge lives only in memory, so the state must outlive it.
-		active := st.attachments > 0 || st.waiters > 0 || st.inFlight > 0 || inGrace || !st.holderFile.contentsKnown()
-		witnessSeq := st.witnessSeq
-		s3Seq := st.s3Seq
-		st.mu.Unlock()
-
-		if active {
-			continue
-		}
-
-		streamID, err := uuid.Parse(sid)
-		if err != nil {
-			klog.Warningf("Failed to parse stream ID %s during idle stream eviction: %v", sid, err)
-			continue
-		}
-
-		if s.streamStore != nil && !s.streamStore.canEvictStream(streamID, witnessSeq, s3Seq) {
-			continue
-		}
-
-		delete(s.streams, sid)
+	type streamEntry struct {
+		id    string
+		state *streamState
 	}
+
+	s.mu.RLock()
+	entries := make([]streamEntry, 0, len(s.streams))
+	for streamIDString, state := range s.streams {
+		entries = append(entries, streamEntry{id: streamIDString, state: state})
+	}
+	s.mu.RUnlock()
+
+	for _, entry := range entries {
+		s.evictOrExpireStream(entry.id, entry.state)
+	}
+}
+
+// evictOrExpireStream forgets an expired writer-lock holder and evicts stream state if idle.
+// It acquires state.holderFile.mu with TryLock (returning immediately if holder file I/O is
+// already in progress so eviction never blocks attach or Server.Close), preserving the lock
+// order holderFile.mu -> Server.mu -> streamState.mu. When the holder has expired, it removes
+// the holder file from disk before clearing state.holder and state.lastSessionEnd in memory.
+// If removal fails, the error is logged, memory is left unchanged, and the stream state stays
+// in s.streams so a later pass retries removal.
+func (s *Server) evictOrExpireStream(streamIDString string, state *streamState) {
+	if !state.holderFile.mu.TryLock() {
+		return
+	}
+	defer state.holderFile.mu.Unlock()
+
+	streamID, err := uuid.Parse(streamIDString)
+	if err != nil {
+		scoped.Log(context.Background()).Error(err, "failed to parse stream ID during idle stream eviction", "stream", streamIDString)
+		return
+	}
+
+	s.mu.Lock()
+	if s.streams[streamIDString] != state {
+		s.mu.Unlock()
+		return
+	}
+
+	state.mu.Lock()
+	now := s.clock.Now()
+	inGrace := state.holder != "" && s.writerLockGrace > 0 && !state.lastSessionEnd.IsZero() && now.Before(state.lastSessionEnd.Add(s.writerLockGrace))
+	expired := state.holder != "" && state.holderSessions == 0 && state.inFlight == 0 && !inGrace
+	if expired {
+		// Unlock Server.mu and streamState.mu for file I/O; holderFile.mu stays held so
+		// no session can attach to this stream and this state cannot be evicted meanwhile.
+		state.mu.Unlock()
+		s.mu.Unlock()
+
+		if err := state.holderFile.clearLocked(s.holderStore, streamID); err != nil {
+			scoped.Log(context.Background()).Error(err, "failed to remove expired stream writer lock holder", "stream", streamID)
+			return
+		}
+
+		s.mu.Lock()
+		state.mu.Lock()
+		state.holder = ""
+		state.lastSessionEnd = time.Time{}
+		inGrace = false
+	}
+
+	// The state must not be evicted if the holder file's last save failed or still names a
+	// holder: that knowledge lives only in memory, so the state must outlive it.
+	active := state.attachments > 0 || state.waiters > 0 || state.inFlight > 0 || inGrace || state.holderFile.saveFailed || state.holderFile.contents != ""
+	witnessSeq := state.witnessSeq
+	s3Seq := state.s3Seq
+	state.mu.Unlock()
+
+	if !active && (s.streamStore == nil || s.streamStore.canEvictStream(streamID, witnessSeq, s3Seq)) {
+		delete(s.streams, streamIDString)
+	}
+	s.mu.Unlock()
 }
 
 // getOrCreateStreamLocked finds or creates the stream state for streamID in s.streams.
@@ -886,7 +938,7 @@ func (s *Server) attachSession(ctx context.Context, streamID uuid.UUID, sessionE
 	if firstLoad && holder != "" {
 		state.holder = holder
 		state.holderSessions = 0
-		state.lastSessionEnd = s.clock.Now()
+		state.lastSessionEnd = s.startedAt
 	}
 
 	select {
