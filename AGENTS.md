@@ -1,6 +1,6 @@
 # Developer & Agent Guidelines
 
-This document describes how to set up your environment and run the full end-to-end (E2E) test suite (`dev/ci/presubmits/ap-e2e`) locally or within autonomous agent containers before submitting code changes (sections 1–3), how to handle errors (section 4), how to write commit messages and PR descriptions (section 5), the Go API rules we hold code to (section 6), PR scope (section 7), naming (section 8), and logging (section 9).
+This document describes how to set up your environment and run the full end-to-end (E2E) test suite (`dev/ci/presubmits/ap-e2e`) locally or within autonomous agent containers before submitting code changes (sections 1–3), how to handle errors (section 4), how to write commit messages and PR descriptions (section 5), the Go API rules we hold code to (section 6), PR scope (section 7), naming (section 8), logging (section 9), and testing (section 10).
 
 ---
 
@@ -220,3 +220,15 @@ New and touched code logs through `scoped.Log(ctx)` with key/value pairs (`log.I
 - **No new package-level `klog.*` calls.** All logging in new or touched code must go through `scoped.Log(ctx)`.
 - **Verbosity:** `klog.V(n)` becomes `log.V(n)`.
 - **Migration per package:** Existing call sites are migrated per package in their own issues, not mixed into feature PRs.
+
+---
+
+## 10. Testing
+
+**We prefer to catch failures with the real code: in the e2e suites and in the stress (torture) tests.** Those suites run on every pull request and every night, and they keep finding real edge cases. Assume they will keep running. A change does not need its own test that rebuilds the system out of fakes to prove what those suites already exercise.
+
+- **Test the outcome, not the implementation.** A test that restates the code's logic (the order of internal calls, how many times a collaborator was invoked, a mock for every dependency) passes when the code is wrong in the same way and fails when the code is improved. It checks that the code is what it is.
+- **Keep tests in proportion to the change.** A short test that checks the inputs and outputs of a function is welcome: an encoder against its decoder, a key builder against the generic one, a parser on its edge cases. A 300-line test for a 20-line fix is not: every later change has to carry it, and it makes the next improvement harder.
+- **The compiler already checks that the code runs.** In Python or Ruby a unit test also proves the code has no typos and calls things that exist. In Go it does not need to, so a test has to earn its place by checking behaviour.
+- **When the e2e or torture tests cannot reach a failure, extend them.** Add the fault, the workload or the assertion there (for example a new disruption in `TestObjectFSTortureE2E`) before writing a scenario test around fakes. A test-only pull request that adds a large mocked scenario is suspect.
+- **For a fix, ask which existing suite would catch the regression,** and say so in the commit message. "A new test that fails without the fix" is not a requirement; it is one way to answer that question, and the right one only when the answer is small.
