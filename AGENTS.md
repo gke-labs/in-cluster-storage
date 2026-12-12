@@ -1,6 +1,6 @@
 # Developer & Agent Guidelines
 
-This document describes how to set up your environment and run the full end-to-end (E2E) test suite (`dev/ci/presubmits/ap-e2e`) locally or within autonomous agent containers before submitting code changes (sections 1–3), how to handle errors (section 4), how to write commit messages and PR descriptions (section 5), the Go API rules we hold code to (section 6), PR scope (section 7), naming (section 8), and logging (section 9).
+This document describes how to set up your environment and run the full end-to-end (E2E) test suite (`dev/ci/presubmits/ap-e2e`) locally or within autonomous agent containers before submitting code changes (sections 1–3), how to handle errors (section 4), how to write commit messages and PR descriptions (section 5), the Go API rules we hold code to (section 6), PR scope (section 7), naming (section 8), logging (section 9), and telemetry (section 10).
 
 ---
 
@@ -220,3 +220,24 @@ New and touched code logs through `scoped.Log(ctx)` with key/value pairs (`log.I
 - **No new package-level `klog.*` calls.** All logging in new or touched code must go through `scoped.Log(ctx)`.
 - **Verbosity:** `klog.V(n)` becomes `log.V(n)`.
 - **Migration per package:** Existing call sites are migrated per package in their own issues, not mixed into feature PRs.
+
+---
+
+## 10. Telemetry
+
+**A span describes one operation; a metric describes the process.** Pick the signal by what the number is about, not by which helper is closest.
+
+- **Span** (`scoped.StartSpan` / `scoped.EndSpan`): one per operation worth timing on its own, such as a volume open, an index refresh, a pack upload, or a start-up step. Not one per call on a hot path (a FUSE read, a record append): those are counted, not traced.
+- **Span attribute:** a fact about that one operation: what it was given (volume, pack, trigger) and what it did (objects listed, bytes read, tables served from the cache, retries). A value belongs on the span if it would be meaningless without the operation.
+- **Gauge:** the current size or level of something the process holds: entries in an index, open volumes, bytes staged, queue depth. Use an observable gauge read on collection. If the value would be the same whichever operation you attached it to, it is a gauge, not a span attribute.
+- **Counter:** a running total of events or bytes: uploads, refusals, bytes written. Rates are derived when the data is read.
+- **Histogram:** the distribution of a duration or size on a path that is too hot to trace per call.
+- **Log line:** an event a person reads. A number that will be summed, averaged or graphed is not a log line.
+
+Tests for choosing: does the value need a time series while no operation is running? Then it is a metric. Does it explain why this one operation was slow or failed? Then it is a span attribute. A value can be both; record it where each question is asked.
+
+Rules that apply to both:
+
+- **Names** are lowercase and dotted, from the component inward (`blob.refresh.packs_listed`), declared as constants beside the code that sets them. Metrics carry a unit.
+- **Metric attributes come from small fixed sets** (an operation, a result, a trigger). No blob hashes, paths, inode numbers or stream IDs on metrics; those identify one operation and belong on its span.
+- **No new machinery per call site.** Instruments are created once, through helpers in `pkg/scoped`, the way spans are.
