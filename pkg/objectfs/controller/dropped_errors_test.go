@@ -264,7 +264,7 @@ type faultyInodeGetIndex struct {
 
 func (f *faultyInodeGetIndex) Get(ctx context.Context, typeName string, key sds.Key) (proto.Message, bool, error) {
 	if f.failInodeGet.Load() && typeName == "objectfs.v1alpha1.Inode" {
-		rootKey, _ := pkInode.Extract(&pb.Inode{Ino: proto.Uint64(1)})
+		rootKey := pb.InodeKey(1)
 		if !bytes.Equal(key.Bytes(), rootKey.Bytes()) {
 			return nil, false, errors.New("injected Inode get failure")
 		}

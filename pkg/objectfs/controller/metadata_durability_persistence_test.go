@@ -192,10 +192,7 @@ func TestMetadataDurability_PreExistingFieldsSurviveReadModifyWrite(t *testing.T
 		t.Fatalf("persistVolumeInfo seed failed: %v", err)
 	}
 
-	volumeInfoKey, err := pkVolumeInfo.Extract(&pb.VolumeInfo{VolumeId: volumeID})
-	if err != nil {
-		t.Fatalf("Extract VolumeInfo key failed: %v", err)
-	}
+	volumeInfoKey := pb.VolumeInfoKey(volumeID)
 
 	// 1. Update metadata durability and verify pre-existing fields survive.
 	if err := volume.PersistMetadataDurability(ctx, pb.MetadataDurability_BARRIER); err != nil {

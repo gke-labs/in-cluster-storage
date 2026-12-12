@@ -23,8 +23,23 @@ set -o pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "${REPO_ROOT}"
 
+tmpdir="$(mktemp -d)"
+trap 'rm -rf "${tmpdir}"' EXIT
+
+go build -o "${tmpdir}/protoc-gen-sds" ./cmd/protoc-gen-sds
+
+# Pass --sds_out via a protoc @argsfile because ap tool protoc's plugin
+# auto-installer inspects CLI flags and does not yet exempt plugins given with
+# an explicit --plugin=NAME=PATH.
+cat > "${tmpdir}/sds.args" <<EOF
+--plugin=protoc-gen-sds=${tmpdir}/protoc-gen-sds
+--sds_out=.
+--sds_opt=module=github.com/gke-labs/in-cluster-storage
+EOF
+
 ap tool protoc \
   -I. \
   --go_out=. --go_opt=module=github.com/gke-labs/in-cluster-storage \
   --go-grpc_out=. --go-grpc_opt=module=github.com/gke-labs/in-cluster-storage \
+  "@${tmpdir}/sds.args" \
   proto/*.proto

@@ -19,6 +19,7 @@ package objectfs.v1alpha1;
 option go_package = "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1";
 
 import "google/protobuf/timestamp.proto";
+import "proto/sds.proto";
 
 service ObjectFSController {
   rpc GetAttr(GetAttrRequest) returns (GetAttrResponse);
@@ -552,6 +553,8 @@ message Degraded {
 }
 
 message VolumeInfo {
+  option (sds.v1.primary_key) = { fields: [1] };
+
   reserved 2;
   reserved "degraded_reason";
 
@@ -718,6 +721,8 @@ message GetExclusiveHoldResponse {
 }
 
 message Inode {
+  option (sds.v1.primary_key) = { fields: [1] };
+
   optional uint64 ino = 1;
   uint32 mode = 2;
   int64 size = 3;
@@ -750,6 +755,8 @@ message Inode {
 }
 
 message DirEntry {
+  option (sds.v1.primary_key) = { fields: [1, 2] };
+
   optional uint64 parent_ino = 1;
   optional string name = 2;
   uint64 ino = 3;
@@ -765,6 +772,8 @@ message Content {
 }
 
 message FileChunk {
+  option (sds.v1.primary_key) = { fields: [1, 2] };
+
   optional uint64 ino = 1;
   optional uint32 index = 2;
   string sha256 = 3;
@@ -772,6 +781,8 @@ message FileChunk {
 }
 
 message XAttr {
+  option (sds.v1.primary_key) = { fields: [1, 2] };
+
   optional uint64 ino = 1;
   optional string name = 2;
   bytes value = 3;

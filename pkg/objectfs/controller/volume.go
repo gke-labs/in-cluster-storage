@@ -54,7 +54,6 @@ import (
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/protobuf/encoding/protojson"
-	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"k8s.io/klog/v2"
@@ -1790,13 +1789,13 @@ type metadataStreamType struct {
 }
 
 var metadataStreamTypes = []metadataStreamType{
-	{message: &pb.Inode{}, keyFields: []int32{1}},
-	{message: &pb.DirEntry{}, keyFields: []int32{1, 2}},
-	{message: &pb.FileChunk{}, keyFields: []int32{1, 2}},
+	{message: &pb.Inode{}, keyFields: pb.InodePrimaryKey.FieldNumbers()},
+	{message: &pb.DirEntry{}, keyFields: pb.DirEntryPrimaryKey.FieldNumbers()},
+	{message: &pb.FileChunk{}, keyFields: pb.FileChunkPrimaryKey.FieldNumbers()},
 	{message: &pb.Content{}, keyFields: []int32{1}},
 	{message: &pb.VolumeStats{}, keyFields: []int32{1}},
-	{message: &pb.XAttr{}, keyFields: []int32{1, 2}},
-	{message: &pb.VolumeInfo{}, keyFields: []int32{1}},
+	{message: &pb.XAttr{}, keyFields: pb.XAttrPrimaryKey.FieldNumbers()},
+	{message: &pb.VolumeInfo{}, keyFields: pb.VolumeInfoPrimaryKey.FieldNumbers()},
 }
 
 func registerMetadataTypes(writer *sds.Writer) error {
@@ -1872,11 +1871,7 @@ func (v *Volume) ensureInodeChunksLoadedLocked(ctx context.Context, tx *sds.Tx, 
 					Index:  proto.Uint32(idx),
 					Sha256: sha,
 				}
-				k, err := pkFileChunk.Extract(chunk)
-				if err != nil {
-					panic(fmt.Sprintf("objectfs: failed to extract chunk key for inode %d index %d: %v", ino, idx, err))
-				}
-				v.recordReadLocked(tx, "objectfs.v1alpha1.FileChunk", k, chunk)
+				v.recordReadLocked(tx, "objectfs.v1alpha1.FileChunk", pb.FileChunkKey(ino, idx), chunk)
 			}
 			if len(node.InlineData) > 0 {
 				chunk := &pb.FileChunk{
@@ -1884,11 +1879,7 @@ func (v *Volume) ensureInodeChunksLoadedLocked(ctx context.Context, tx *sds.Tx, 
 					Index:      proto.Uint32(0),
 					InlineData: append([]byte(nil), node.InlineData...),
 				}
-				k, err := pkFileChunk.Extract(chunk)
-				if err != nil {
-					panic(fmt.Sprintf("objectfs: failed to extract inline chunk key for inode %d: %v", ino, err))
-				}
-				v.recordReadLocked(tx, "objectfs.v1alpha1.FileChunk", k, chunk)
+				v.recordReadLocked(tx, "objectfs.v1alpha1.FileChunk", pb.FileChunkKey(ino, 0), chunk)
 			}
 		}
 		return nil
@@ -2279,10 +2270,7 @@ func (v *Volume) persistVolumeInfo(ctx context.Context, mutate func(*pb.VolumeIn
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
-	volumeInfoKey, err := pkVolumeInfo.Extract(&pb.VolumeInfo{VolumeId: v.volumeID})
-	if err != nil {
-		return 0, fmt.Errorf("failed to extract VolumeInfo key: %w", err)
-	}
+	volumeInfoKey := pb.VolumeInfoKey(v.volumeID)
 
 	var beforeMessage proto.Message
 	exists := false
@@ -2705,11 +2693,7 @@ func (v *Volume) allocInode(tx *sds.Tx) uint64 {
 		// Soundness: the allocator assigns strictly monotonic inode numbers and never reuses numbers
 		// (initialized from max(max_ino, replayed) + stride). Therefore, the new inode row and all its
 		// potential FileChunk keys are guaranteed to be absent without needing view/index lookups.
-		key, err := pkInode.Extract(&pb.Inode{Ino: proto.Uint64(ino)})
-		if err != nil {
-			panic(fmt.Sprintf("objectfs: failed to extract inode key for %d: %v", ino, err))
-		}
-		v.recordReadLocked(tx, "objectfs.v1alpha1.Inode", key, nil)
+		v.recordReadLocked(tx, "objectfs.v1alpha1.Inode", pb.InodeKey(ino), nil)
 		chunkPrefix, pErr := sds.EncodeKeyPrefix(&pb.FileChunk{Ino: proto.Uint64(ino)}, 1)
 		if pErr != nil {
 			panic(fmt.Sprintf("objectfs: failed to encode chunk prefix for inode %d: %v", ino, pErr))
@@ -2725,27 +2709,6 @@ func cleanPath(p string) string {
 		cleaned = "/" + cleaned
 	}
 	return cleaned
-}
-
-var (
-	pkInode      = sds.NewPrimaryKey(1)
-	pkDirEntry   = sds.NewPrimaryKey(1, 2)
-	pkFileChunk  = sds.NewPrimaryKey(1, 2)
-	pkXAttr      = sds.NewPrimaryKey(1, 2)
-	pkVolumeInfo = sds.NewPrimaryKey(1)
-)
-
-// fileChunkKey builds the canonical primary key for a pb.FileChunk row
-// (ino=1, index=2) directly in protobuf wire format without constructing a
-// proto message or using reflection.
-func fileChunkKey(inodeID uint64, chunkIndex uint32) sds.Key {
-	// Two varint fields: 1-byte tag + up to 10-byte uint64 + 1-byte tag + up to 5-byte uint32.
-	var buffer [17]byte
-	encoded := protowire.AppendTag(buffer[:0], 1, protowire.VarintType)
-	encoded = protowire.AppendVarint(encoded, inodeID)
-	encoded = protowire.AppendTag(encoded, 2, protowire.VarintType)
-	encoded = protowire.AppendVarint(encoded, uint64(chunkIndex))
-	return sds.NewKeyFromBytes(encoded)
 }
 
 // VolumeStats contains aggregated operational and cache metrics for a Volume.
@@ -2986,15 +2949,15 @@ func (v *Volume) scanLimitSQLiteRowsLocked(ctx context.Context, tx *sds.Tx, type
 			var pk *sds.PrimaryKey
 			switch typeName {
 			case "objectfs.v1alpha1.Inode":
-				pk = pkInode
+				pk = pb.InodePrimaryKey
 			case "objectfs.v1alpha1.DirEntry":
-				pk = pkDirEntry
+				pk = pb.DirEntryPrimaryKey
 			case "objectfs.v1alpha1.FileChunk":
-				pk = pkFileChunk
+				pk = pb.FileChunkPrimaryKey
 			case "objectfs.v1alpha1.XAttr":
-				pk = pkXAttr
+				pk = pb.XAttrPrimaryKey
 			case VolumeInfoTypeName:
-				pk = pkVolumeInfo
+				pk = pb.VolumeInfoPrimaryKey
 			}
 			if pk != nil {
 				k, err := pk.Extract(msg)
@@ -3153,10 +3116,7 @@ func (v *Volume) deleteInodeRowsLocked(ctx context.Context, tx *sds.Tx, ino uint
 func (v *Volume) getInodeRowLocked(ctx context.Context, tx *sds.Tx, inodeID uint64) (*pb.Inode, error) {
 	inodeID = v.normalizeInodeID(inodeID)
 
-	key, err := pkInode.Extract(&pb.Inode{Ino: proto.Uint64(inodeID)})
-	if err != nil {
-		return nil, err
-	}
+	key := pb.InodeKey(inodeID)
 	// Loaded Inode message is shared/immutable; CachedInode.mutate must be used for any writes.
 	msg, ok, err := v.getSQLiteRowLocked(ctx, tx, "objectfs.v1alpha1.Inode", key)
 	if err != nil {
@@ -3172,7 +3132,7 @@ func (v *Volume) getInodeRowLocked(ctx context.Context, tx *sds.Tx, inodeID uint
 // Contract: the caller holds v.mu for reading or writing, and because read
 // paths hold it shared, the function must not write any Volume state.
 func (v *Volume) getFileChunkLocked(ctx context.Context, tx *sds.Tx, inodeID uint64, chunkIndex uint32) (*pb.FileChunk, bool, error) {
-	key := fileChunkKey(inodeID, chunkIndex)
+	key := pb.FileChunkKey(inodeID, chunkIndex)
 	// Loaded FileChunk message is shared/immutable.
 	msg, ok, err := v.getSQLiteRowLocked(ctx, tx, "objectfs.v1alpha1.FileChunk", key)
 	if err != nil {
@@ -3207,13 +3167,7 @@ func (v *Volume) getDirEntrySQLiteLocked(ctx context.Context, tx *sds.Tx, parent
 	if v.metadataView == nil {
 		return nil, false, nil
 	}
-	key, err := pkDirEntry.Extract(&pb.DirEntry{
-		ParentIno: proto.Uint64(parentInodeID),
-		Name:      proto.String(name),
-	})
-	if err != nil {
-		return nil, false, err
-	}
+	key := pb.DirEntryKey(parentInodeID, name)
 	// Loaded DirEntry message is shared/immutable.
 	msg, ok, err := v.getSQLiteRowLocked(ctx, tx, "objectfs.v1alpha1.DirEntry", key)
 	if err != nil {
@@ -3408,13 +3362,7 @@ func (v *Volume) GetXAttr(ctx context.Context, inodeID uint64, name string) ([]b
 		return nil, err
 	}
 
-	key, err := pkXAttr.Extract(&pb.XAttr{
-		Ino:  proto.Uint64(inodeID),
-		Name: proto.String(name),
-	})
-	if err != nil {
-		return nil, err
-	}
+	key := pb.XAttrKey(inodeID, name)
 
 	msg, ok, err := v.getSQLiteRowLocked(ctx, nil, "objectfs.v1alpha1.XAttr", key)
 	if err != nil {
@@ -3464,13 +3412,7 @@ func (v *Volume) SetXAttr(ctx context.Context, request *pb.SetXAttrRequest) erro
 			return nil, nil, err
 		}
 
-		key, err := pkXAttr.Extract(&pb.XAttr{
-			Ino:  proto.Uint64(inodeID),
-			Name: proto.String(name),
-		})
-		if err != nil {
-			return nil, nil, err
-		}
+		key := pb.XAttrKey(inodeID, name)
 
 		_, exists, err := v.getSQLiteRowLocked(ctx, tx, "objectfs.v1alpha1.XAttr", key)
 		if err != nil {
@@ -3612,13 +3554,7 @@ func (v *Volume) RemoveXAttr(ctx context.Context, request *pb.RemoveXAttrRequest
 			return nil, nil, err
 		}
 
-		key, err := pkXAttr.Extract(&pb.XAttr{
-			Ino:  proto.Uint64(inodeID),
-			Name: proto.String(name),
-		})
-		if err != nil {
-			return nil, nil, err
-		}
+		key := pb.XAttrKey(inodeID, name)
 
 		_, exists, err := v.getSQLiteRowLocked(ctx, tx, "objectfs.v1alpha1.XAttr", key)
 		if err != nil {
@@ -7705,10 +7641,7 @@ func (v *Volume) loadFromBackendMetadataLocked(ctx context.Context) error {
 	}
 
 	if !initialized {
-		rootKey, err := pkInode.Extract(&pb.Inode{Ino: proto.Uint64(1)})
-		if err != nil {
-			return fmt.Errorf("failed to extract root inode key: %w", err)
-		}
+		rootKey := pb.InodeKey(1)
 		msg, ok, err := v.metadataView.Get(ctx, InodeTypeName, rootKey)
 		if err != nil {
 			return fmt.Errorf("failed to get root inode: %w", err)
@@ -7784,10 +7717,7 @@ func (v *Volume) loadVolumeInfoLocked(ctx context.Context) error {
 	if v.metadataView == nil {
 		return nil
 	}
-	volumeInfoKey, err := pkVolumeInfo.Extract(&pb.VolumeInfo{VolumeId: v.volumeID})
-	if err != nil {
-		return fmt.Errorf("failed to extract VolumeInfo key: %w", err)
-	}
+	volumeInfoKey := pb.VolumeInfoKey(v.volumeID)
 	storedMessage, ok, err := v.metadataView.Get(ctx, VolumeInfoTypeName, volumeInfoKey)
 	if err != nil {
 		return fmt.Errorf("failed to get VolumeInfo: %w", err)

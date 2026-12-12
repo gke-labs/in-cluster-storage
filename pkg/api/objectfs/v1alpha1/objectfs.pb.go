@@ -21,6 +21,7 @@
 package v1alpha1
 
 import (
+	_ "github.com/gke-labs/in-cluster-storage/pkg/api/sds/v1"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
@@ -6481,7 +6482,7 @@ var File_proto_objectfs_proto protoreflect.FileDescriptor
 
 const file_proto_objectfs_proto_rawDesc = "" +
 	"\n" +
-	"\x14proto/objectfs.proto\x12\x11objectfs.v1alpha1\x1a\x1fgoogle/protobuf/timestamp.proto\"\x9b\x01\n" +
+	"\x14proto/objectfs.proto\x12\x11objectfs.v1alpha1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x0fproto/sds.proto\"\x9b\x01\n" +
 	"\tEntryAttr\x12.\n" +
 	"\x05inode\x18\x01 \x01(\v2\x18.objectfs.v1alpha1.InodeR\x05inode\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12!\n" +
@@ -6785,7 +6786,7 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x05since\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\x05since\">\n" +
 	"\x04Code\x12\x1d\n" +
 	"\x19DEGRADED_CODE_UNSPECIFIED\x10\x00\x12\x17\n" +
-	"\x13WAL_STREAM_DEGRADED\x10\x01\"\xb4\x03\n" +
+	"\x13WAL_STREAM_DEGRADED\x10\x01\"\xbd\x03\n" +
 	"\n" +
 	"VolumeInfo\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x127\n" +
@@ -6794,7 +6795,8 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\adeleted\x18\x05 \x01(\bR\adeleted\x12!\n" +
 	"\tretention\x18\x06 \x01(\x05H\x00R\tretention\x88\x01\x01\x12V\n" +
 	"\x13metadata_durability\x18\a \x01(\x0e2%.objectfs.v1alpha1.MetadataDurabilityR\x12metadataDurability\x12G\n" +
-	"\x0ewal_durability\x18\b \x01(\x0e2 .objectfs.v1alpha1.WalDurabilityR\rwalDurabilityB\f\n" +
+	"\x0ewal_durability\x18\b \x01(\x0e2 .objectfs.v1alpha1.WalDurabilityR\rwalDurability:\a\x82\xb5\x18\x03\n" +
+	"\x01\x01B\f\n" +
 	"\n" +
 	"_retentionJ\x04\b\x02\x10\x03R\x0fdegraded_reason\"n\n" +
 	"\x13ListVolumesResponse\x127\n" +
@@ -6902,7 +6904,7 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x17GetExclusiveHoldRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\"P\n" +
 	"\x18GetExclusiveHoldResponse\x124\n" +
-	"\x04hold\x18\x01 \x01(\v2 .objectfs.v1alpha1.ExclusiveHoldR\x04hold\"\xde\x05\n" +
+	"\x04hold\x18\x01 \x01(\v2 .objectfs.v1alpha1.ExclusiveHoldR\x04hold\"\xe7\x05\n" +
 	"\x05Inode\x12\x15\n" +
 	"\x03ino\x18\x01 \x01(\x04H\x00R\x03ino\x88\x01\x01\x12\x12\n" +
 	"\x04mode\x18\x02 \x01(\rR\x04mode\x12\x12\n" +
@@ -6928,10 +6930,11 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\vxattr_count\x18\x13 \x01(\rH\x02R\n" +
 	"xattrCount\x88\x01\x01\x125\n" +
 	"\x17last_removal_request_id\x18\x14 \x01(\fR\x14lastRemovalRequestId\x121\n" +
-	"\x15last_xattr_request_id\x18\x15 \x01(\fR\x12lastXattrRequestIdB\x06\n" +
+	"\x15last_xattr_request_id\x18\x15 \x01(\fR\x12lastXattrRequestId:\a\x82\xb5\x18\x03\n" +
+	"\x01\x01B\x06\n" +
 	"\x04_inoB\r\n" +
 	"\v_parent_inoB\x0e\n" +
-	"\f_xattr_count\"\xbb\x01\n" +
+	"\f_xattr_count\"\xc5\x01\n" +
 	"\bDirEntry\x12\"\n" +
 	"\n" +
 	"parent_ino\x18\x01 \x01(\x04H\x00R\tparentIno\x88\x01\x01\x12\x17\n" +
@@ -6940,25 +6943,28 @@ const file_proto_objectfs_proto_rawDesc = "" +
 	"\x06is_dir\x18\x04 \x01(\bR\x05isDir\x12\x12\n" +
 	"\x04mode\x18\x05 \x01(\rR\x04mode\x12\x1d\n" +
 	"\n" +
-	"request_id\x18\x06 \x01(\fR\trequestIdB\r\n" +
+	"request_id\x18\x06 \x01(\fR\trequestId:\b\x82\xb5\x18\x04\n" +
+	"\x02\x01\x02B\r\n" +
 	"\v_parent_inoB\a\n" +
 	"\x05_name\"E\n" +
 	"\aContent\x12\x1b\n" +
 	"\x06sha256\x18\x01 \x01(\tH\x00R\x06sha256\x88\x01\x01\x12\x12\n" +
 	"\x04data\x18\x02 \x01(\fR\x04dataB\t\n" +
-	"\a_sha256\"\x88\x01\n" +
+	"\a_sha256\"\x92\x01\n" +
 	"\tFileChunk\x12\x15\n" +
 	"\x03ino\x18\x01 \x01(\x04H\x00R\x03ino\x88\x01\x01\x12\x19\n" +
 	"\x05index\x18\x02 \x01(\rH\x01R\x05index\x88\x01\x01\x12\x16\n" +
 	"\x06sha256\x18\x03 \x01(\tR\x06sha256\x12\x1f\n" +
 	"\vinline_data\x18\x04 \x01(\fR\n" +
-	"inlineDataB\x06\n" +
+	"inlineData:\b\x82\xb5\x18\x04\n" +
+	"\x02\x01\x02B\x06\n" +
 	"\x04_inoB\b\n" +
-	"\x06_index\"^\n" +
+	"\x06_index\"h\n" +
 	"\x05XAttr\x12\x15\n" +
 	"\x03ino\x18\x01 \x01(\x04H\x00R\x03ino\x88\x01\x01\x12\x17\n" +
 	"\x04name\x18\x02 \x01(\tH\x01R\x04name\x88\x01\x01\x12\x14\n" +
-	"\x05value\x18\x03 \x01(\fR\x05valueB\x06\n" +
+	"\x05value\x18\x03 \x01(\fR\x05value:\b\x82\xb5\x18\x04\n" +
+	"\x02\x01\x02B\x06\n" +
 	"\x04_inoB\a\n" +
 	"\x05_name\"H\n" +
 	"\x13RepairVolumeRequest\x12\x1b\n" +

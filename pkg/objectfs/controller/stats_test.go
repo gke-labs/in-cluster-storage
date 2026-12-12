@@ -848,10 +848,7 @@ func TestVolume_ReadsBeforeWritesAssertionPanicsInAllModes(t *testing.T) {
 	tx := vol.beginTxLocked("TestOp")
 
 	// Buffer a write first
-	key, err := pkInode.Extract(&pb.Inode{Ino: proto.Uint64(1234)})
-	if err != nil {
-		t.Fatalf("pkInode.Extract failed: %v", err)
-	}
+	key := pb.InodeKey(1234)
 	vol.recordReadLocked(tx, "objectfs.v1alpha1.Inode", key, nil)
 	if _, err := tx.Insert(ctx, &pb.Inode{Ino: proto.Uint64(1234), Mode: 0644}); err != nil {
 		t.Fatalf("tx.Insert failed: %v", err)

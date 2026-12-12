@@ -494,6 +494,67 @@ func (x *Registry) GetTypes() []*TypeDefinition {
 	return nil
 }
 
+type PrimaryKey struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Fields        []int32                `protobuf:"varint,1,rep,packed,name=fields,proto3" json:"fields,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PrimaryKey) Reset() {
+	*x = PrimaryKey{}
+	mi := &file_proto_sds_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PrimaryKey) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PrimaryKey) ProtoMessage() {}
+
+func (x *PrimaryKey) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_sds_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PrimaryKey.ProtoReflect.Descriptor instead.
+func (*PrimaryKey) Descriptor() ([]byte, []int) {
+	return file_proto_sds_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *PrimaryKey) GetFields() []int32 {
+	if x != nil {
+		return x.Fields
+	}
+	return nil
+}
+
+var file_proto_sds_proto_extTypes = []protoimpl.ExtensionInfo{
+	{
+		ExtendedType:  (*descriptorpb.MessageOptions)(nil),
+		ExtensionType: (*PrimaryKey)(nil),
+		Field:         50000,
+		Name:          "sds.v1.primary_key",
+		Tag:           "bytes,50000,opt,name=primary_key",
+		Filename:      "proto/sds.proto",
+	},
+}
+
+// Extension fields to descriptorpb.MessageOptions.
+var (
+	// optional sds.v1.PrimaryKey primary_key = 50000;
+	E_PrimaryKey = &file_proto_sds_proto_extTypes[0]
+)
+
 var File_proto_sds_proto protoreflect.FileDescriptor
 
 const file_proto_sds_proto_rawDesc = "" +
@@ -540,7 +601,12 @@ const file_proto_sds_proto_rawDesc = "" +
 	"\n" +
 	"created_at\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\"8\n" +
 	"\bRegistry\x12,\n" +
-	"\x05types\x18\x01 \x03(\v2\x16.sds.v1.TypeDefinitionR\x05typesB:Z8github.com/gke-labs/in-cluster-storage/pkg/api/sds/v1;v1b\x06proto3"
+	"\x05types\x18\x01 \x03(\v2\x16.sds.v1.TypeDefinitionR\x05types\"$\n" +
+	"\n" +
+	"PrimaryKey\x12\x16\n" +
+	"\x06fields\x18\x01 \x03(\x05R\x06fields:V\n" +
+	"\vprimary_key\x12\x1f.google.protobuf.MessageOptions\x18І\x03 \x01(\v2\x12.sds.v1.PrimaryKeyR\n" +
+	"primaryKeyB:Z8github.com/gke-labs/in-cluster-storage/pkg/api/sds/v1;v1b\x06proto3"
 
 var (
 	file_proto_sds_proto_rawDescOnce sync.Once
@@ -555,7 +621,7 @@ func file_proto_sds_proto_rawDescGZIP() []byte {
 }
 
 var file_proto_sds_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_proto_sds_proto_msgTypes = make([]protoimpl.MessageInfo, 6)
+var file_proto_sds_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
 var file_proto_sds_proto_goTypes = []any{
 	(OpRecord_Op)(0),                       // 0: sds.v1.OpRecord.Op
 	(*TypeDefinition)(nil),                 // 1: sds.v1.TypeDefinition
@@ -564,21 +630,25 @@ var file_proto_sds_proto_goTypes = []any{
 	(*SnapshotPointer)(nil),                // 4: sds.v1.SnapshotPointer
 	(*StreamHeader)(nil),                   // 5: sds.v1.StreamHeader
 	(*Registry)(nil),                       // 6: sds.v1.Registry
-	(*descriptorpb.FileDescriptorSet)(nil), // 7: google.protobuf.FileDescriptorSet
-	(*timestamppb.Timestamp)(nil),          // 8: google.protobuf.Timestamp
+	(*PrimaryKey)(nil),                     // 7: sds.v1.PrimaryKey
+	(*descriptorpb.FileDescriptorSet)(nil), // 8: google.protobuf.FileDescriptorSet
+	(*timestamppb.Timestamp)(nil),          // 9: google.protobuf.Timestamp
+	(*descriptorpb.MessageOptions)(nil),    // 10: google.protobuf.MessageOptions
 }
 var file_proto_sds_proto_depIdxs = []int32{
-	7, // 0: sds.v1.TypeDefinition.descriptors:type_name -> google.protobuf.FileDescriptorSet
-	0, // 1: sds.v1.OpRecord.op:type_name -> sds.v1.OpRecord.Op
-	8, // 2: sds.v1.TxCommit.commit_time:type_name -> google.protobuf.Timestamp
-	8, // 3: sds.v1.SnapshotPointer.created_at:type_name -> google.protobuf.Timestamp
-	8, // 4: sds.v1.StreamHeader.created_at:type_name -> google.protobuf.Timestamp
-	1, // 5: sds.v1.Registry.types:type_name -> sds.v1.TypeDefinition
-	6, // [6:6] is the sub-list for method output_type
-	6, // [6:6] is the sub-list for method input_type
-	6, // [6:6] is the sub-list for extension type_name
-	6, // [6:6] is the sub-list for extension extendee
-	0, // [0:6] is the sub-list for field type_name
+	8,  // 0: sds.v1.TypeDefinition.descriptors:type_name -> google.protobuf.FileDescriptorSet
+	0,  // 1: sds.v1.OpRecord.op:type_name -> sds.v1.OpRecord.Op
+	9,  // 2: sds.v1.TxCommit.commit_time:type_name -> google.protobuf.Timestamp
+	9,  // 3: sds.v1.SnapshotPointer.created_at:type_name -> google.protobuf.Timestamp
+	9,  // 4: sds.v1.StreamHeader.created_at:type_name -> google.protobuf.Timestamp
+	1,  // 5: sds.v1.Registry.types:type_name -> sds.v1.TypeDefinition
+	10, // 6: sds.v1.primary_key:extendee -> google.protobuf.MessageOptions
+	7,  // 7: sds.v1.primary_key:type_name -> sds.v1.PrimaryKey
+	8,  // [8:8] is the sub-list for method output_type
+	8,  // [8:8] is the sub-list for method input_type
+	7,  // [7:8] is the sub-list for extension type_name
+	6,  // [6:7] is the sub-list for extension extendee
+	0,  // [0:6] is the sub-list for field type_name
 }
 
 func init() { file_proto_sds_proto_init() }
@@ -592,14 +662,15 @@ func file_proto_sds_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_sds_proto_rawDesc), len(file_proto_sds_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   6,
-			NumExtensions: 0,
+			NumMessages:   7,
+			NumExtensions: 1,
 			NumServices:   0,
 		},
 		GoTypes:           file_proto_sds_proto_goTypes,
 		DependencyIndexes: file_proto_sds_proto_depIdxs,
 		EnumInfos:         file_proto_sds_proto_enumTypes,
 		MessageInfos:      file_proto_sds_proto_msgTypes,
+		ExtensionInfos:    file_proto_sds_proto_extTypes,
 	}.Build()
 	File_proto_sds_proto = out.File
 	file_proto_sds_proto_goTypes = nil

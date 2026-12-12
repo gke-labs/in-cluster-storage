@@ -1695,19 +1695,13 @@ func TestSnapshotRestoreRebuildFromLog(t *testing.T) {
 	}
 
 	// 6. Verify rebuilt index content matches recovery state
-	entryKeyFinal, err := pkDirEntry.Extract(&pb.DirEntry{ParentIno: proto.Uint64(1), Name: proto.String("final.txt")})
-	if err != nil {
-		t.Fatalf("Extract final.txt key failed: %v", err)
-	}
+	entryKeyFinal := pb.DirEntryKey(1, "final.txt")
 	msgFinal, okFinal, err := rebuiltIdx.Get(ctx, "objectfs.v1alpha1.DirEntry", entryKeyFinal)
 	if err != nil || !okFinal || msgFinal == nil {
 		t.Fatalf("final.txt not found in rebuilt index: ok=%v err=%v", okFinal, err)
 	}
 
-	entryKeyTemp, err := pkDirEntry.Extract(&pb.DirEntry{ParentIno: proto.Uint64(1), Name: proto.String("temp.txt")})
-	if err != nil {
-		t.Fatalf("Extract temp.txt key failed: %v", err)
-	}
+	entryKeyTemp := pb.DirEntryKey(1, "temp.txt")
 	_, okTemp, err := rebuiltIdx.Get(ctx, "objectfs.v1alpha1.DirEntry", entryKeyTemp)
 	if err != nil {
 		t.Fatalf("Get temp.txt failed: %v", err)
@@ -1800,10 +1794,7 @@ func TestVolume_RebuildIndexTargetlessWALStream(t *testing.T) {
 
 	// Verify entries in rebuilt index
 	for i := 0; i < 3; i++ {
-		entryKey, err := pkDirEntry.Extract(&pb.DirEntry{ParentIno: proto.Uint64(1), Name: proto.String(fmt.Sprintf("live_file_%d.txt", i))})
-		if err != nil {
-			t.Fatalf("Extract key failed: %v", err)
-		}
+		entryKey := pb.DirEntryKey(1, fmt.Sprintf("live_file_%d.txt", i))
 		msg, ok, err := rebuiltIdx.Get(ctx, "objectfs.v1alpha1.DirEntry", entryKey)
 		if err != nil || !ok || msg == nil {
 			t.Errorf("live_file_%d.txt not found in rebuilt index: ok=%v, err=%v", i, ok, err)

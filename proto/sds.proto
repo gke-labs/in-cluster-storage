@@ -67,3 +67,12 @@ message StreamHeader {
 message Registry {
   repeated TypeDefinition types = 1;
 }
+
+message PrimaryKey {
+  repeated int32 fields = 1;
+}
+
+extend google.protobuf.MessageOptions {
+  PrimaryKey primary_key = 50000;
+}
+
