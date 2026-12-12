@@ -26,6 +26,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	otelcodes "go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 type countingRefreshBackend struct {
@@ -241,5 +247,121 @@ func TestRefreshIndexes_ContextCancellation(t *testing.T) {
 	}
 	if got := backend.listCalls.Load(); got != 0 {
 		t.Errorf("ListObjects calls during reads of indexed packs = %d, want 0", got)
+	}
+}
+
+type failingListBackend struct {
+	ObjectStorageBackend
+	listErr error
+}
+
+func (b *failingListBackend) ListObjects(ctx context.Context, volumeID, prefix string) ([]ObjectEntry, error) {
+	return nil, b.listErr
+}
+
+func TestRefreshIndexes_Span(t *testing.T) {
+	exporter := tracetest.NewInMemoryExporter()
+	tracerProvider := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter))
+	previousProvider := otel.GetTracerProvider()
+	otel.SetTracerProvider(tracerProvider)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previousProvider)
+		if err := tracerProvider.Shutdown(context.WithoutCancel(t.Context())); err != nil {
+			t.Errorf("failed to shut down tracer provider: %v", err)
+		}
+	})
+
+	ctx := t.Context()
+	backend := newTestMemoryBackend()
+	cacheDirectory := t.TempDir()
+
+	// Seed pack 1 (2 blobs) and warm the local pack table cache with it.
+	writerStore := NewStore(backend, 0)
+	if err := writerStore.PutBlobs(ctx, map[string]ByteStream{
+		"blob-a": NewByteStreamFromBytes([]byte("pack-one-blob-a")),
+		"blob-b": NewByteStreamFromBytes([]byte("pack-one-blob-b")),
+	}); err != nil {
+		t.Fatalf("PutBlobs pack 1: %v", err)
+	}
+	warmStore := NewStore(backend, 0)
+	warmStore.SetPackTableCacheDirectory(cacheDirectory)
+	if err := warmStore.RefreshIndexes(ctx); err != nil {
+		t.Fatalf("warm RefreshIndexes: %v", err)
+	}
+
+	// Seed pack 2 (1 blob, uncached) and 1 standalone loose blob.
+	if err := writerStore.PutBlobs(ctx, map[string]ByteStream{
+		"blob-c": NewByteStreamFromBytes([]byte("pack-two-blob-c")),
+	}); err != nil {
+		t.Fatalf("PutBlobs pack 2: %v", err)
+	}
+	looseStore := NewStore(backend, 1)
+	if err := looseStore.PutBlobs(ctx, map[string]ByteStream{
+		"loose": NewByteStreamFromBytes([]byte("standalone-loose-blob")),
+	}); err != nil {
+		t.Fatalf("PutBlobs loose: %v", err)
+	}
+
+	exporter.Reset()
+
+	store := NewStore(backend, 0)
+	store.SetPackTableCacheDirectory(cacheDirectory)
+	if err := store.RefreshIndexes(ctx); err != nil {
+		t.Fatalf("RefreshIndexes: %v", err)
+	}
+
+	spans := exporter.GetSpans()
+	if len(spans) != 1 {
+		t.Fatalf("got %d spans, want 1", len(spans))
+	}
+	span := spans[0]
+	if span.Name != spanRefreshIndexes {
+		t.Fatalf("span name = %q, want %q", span.Name, spanRefreshIndexes)
+	}
+	if span.Status.Code != otelcodes.Unset {
+		t.Fatalf("span status = %v (%q), want Unset", span.Status.Code, span.Status.Description)
+	}
+
+	wantAttributes := map[attribute.Key]int64{
+		attributeRefreshObjectsListed:       3,
+		attributeRefreshPacksListed:         2,
+		attributeRefreshPackTablesFromCache: 1,
+		attributeRefreshPackTablesFromStore: 1,
+		attributeRefreshPacksIndexed:        2,
+		attributeRefreshBlobsIndexed:        4,
+	}
+	attributes := attribute.NewSet(span.Attributes...)
+	if attributes.Len() != len(wantAttributes) {
+		t.Fatalf("attribute count = %d, want %d: %v", attributes.Len(), len(wantAttributes), span.Attributes)
+	}
+	for key, want := range wantAttributes {
+		got, ok := attributes.Value(key)
+		if !ok {
+			t.Errorf("missing span attribute %q", key)
+			continue
+		}
+		if got.AsInt64() != want {
+			t.Errorf("span attribute %q = %d, want %d", key, got.AsInt64(), want)
+		}
+	}
+
+	// Verify error status is recorded on failure via scoped.EndSpan.
+	exporter.Reset()
+	listErr := errors.New("backend list failure")
+	failingStore := NewStore(&failingListBackend{ObjectStorageBackend: backend, listErr: listErr}, 0)
+	err := failingStore.RefreshIndexes(ctx)
+	if !errors.Is(err, listErr) {
+		t.Fatalf("RefreshIndexes error = %v, want %v", err, listErr)
+	}
+	errorSpans := exporter.GetSpans()
+	if len(errorSpans) != 1 {
+		t.Fatalf("got %d error spans, want 1", len(errorSpans))
+	}
+	if errorSpans[0].Name != spanRefreshIndexes {
+		t.Fatalf("error span name = %q, want %q", errorSpans[0].Name, spanRefreshIndexes)
+	}
+	if errorSpans[0].Status.Code != otelcodes.Error || errorSpans[0].Status.Description != err.Error() {
+		t.Fatalf("error span status = %v (%q), want Error (%q)",
+			errorSpans[0].Status.Code, errorSpans[0].Status.Description, err.Error())
 	}
 }

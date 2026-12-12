@@ -31,11 +31,13 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gke-labs/in-cluster-storage/pkg/errutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/tempfile"
+	"go.opentelemetry.io/otel/attribute"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/singleflight"
 )
@@ -50,6 +52,15 @@ const (
 	// in-flight table buffers under 1 MiB (16 * 48 KiB), and stays well within
 	// object-store connection and rate limits.
 	refreshIndexConcurrency = 16
+
+	spanRefreshIndexes = "blob.RefreshIndexes"
+
+	attributeRefreshObjectsListed       = "blob.refresh.objects_listed"
+	attributeRefreshPacksListed         = "blob.refresh.packs_listed"
+	attributeRefreshPackTablesFromCache = "blob.refresh.pack_tables_from_cache"
+	attributeRefreshPackTablesFromStore = "blob.refresh.pack_tables_from_store"
+	attributeRefreshPacksIndexed        = "blob.refresh.packs_indexed"
+	attributeRefreshBlobsIndexed        = "blob.refresh.blobs_indexed"
 )
 
 // ErrNotFound is returned when a requested blob does not exist in the store.
@@ -313,12 +324,34 @@ func (s *Store) RefreshIndexes(ctx context.Context) error {
 	}
 }
 
-func (s *Store) refreshIndexes(ctx context.Context) error {
+func (s *Store) refreshIndexes(ctx context.Context) (err error) {
+	ctx, span := scoped.StartSpan(ctx, spanRefreshIndexes)
+	var objectsListed int64
+	var packsListed int64
+	var packTablesFromCache int64
+	var packTablesFromStore atomic.Int64
+	defer func() {
+		s.mu.RLock()
+		packsIndexed := int64(len(s.packIndexes))
+		blobsIndexed := int64(len(s.shaToLocation))
+		s.mu.RUnlock()
+		span.SetAttributes(
+			attribute.Int64(attributeRefreshObjectsListed, objectsListed),
+			attribute.Int64(attributeRefreshPacksListed, packsListed),
+			attribute.Int64(attributeRefreshPackTablesFromCache, packTablesFromCache),
+			attribute.Int64(attributeRefreshPackTablesFromStore, packTablesFromStore.Load()),
+			attribute.Int64(attributeRefreshPacksIndexed, packsIndexed),
+			attribute.Int64(attributeRefreshBlobsIndexed, blobsIndexed),
+		)
+		scoped.EndSpan(span, &err)
+	}()
+
 	objects, err := s.backend.ListObjects(ctx, "", "blobs/")
 	if err != nil {
 		scoped.Log(ctx).Error(err, "failed to list blobs during RefreshIndexes")
 		return fmt.Errorf("failed to list blobs: %w", err)
 	}
+	objectsListed = int64(len(objects))
 
 	s.mu.Lock()
 	cache := s.tableCache
@@ -330,6 +363,7 @@ func (s *Store) refreshIndexes(ctx context.Context) error {
 	for _, objectEntry := range objects {
 		objectKey := objectEntry.Key
 		if strings.HasSuffix(objectKey, ".pack") {
+			packsListed++
 			if cache != nil {
 				activeCacheKeys[path.Base(objectKey)] = struct{}{}
 			}
@@ -359,6 +393,7 @@ func (s *Store) refreshIndexes(ctx context.Context) error {
 			cachedPack, cacheErr := cache.load(cacheKey)
 			if cacheErr == nil {
 				s.installPackTable(packKey, cachedPack)
+				packTablesFromCache++
 				continue
 			}
 			if !errors.Is(cacheErr, os.ErrNotExist) {
@@ -396,15 +431,16 @@ func (s *Store) refreshIndexes(ctx context.Context) error {
 				cache.store(ctx, path.Base(packKey), rawTable)
 			}
 			s.installPackTable(packKey, packFile)
+			packTablesFromStore.Add(1)
 			return nil
 		})
 	}
 	waitErr := group.Wait()
 
 	joined := errors.Join(packErrors...)
-	for _, err := range []error{waitErr, cancelErr} {
-		if err != nil && !errors.Is(joined, err) {
-			joined = errors.Join(joined, err)
+	for _, extraErr := range []error{waitErr, cancelErr} {
+		if extraErr != nil && !errors.Is(joined, extraErr) {
+			joined = errors.Join(joined, extraErr)
 		}
 	}
 	return joined
