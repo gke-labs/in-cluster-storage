@@ -18,6 +18,10 @@ package controller
 
 import (
 	"context"
+	"errors"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -83,4 +87,132 @@ func TestRunnable(t *testing.T) {
 	if freshFnRan {
 		t.Fatal("expected function to never run on stopped Runnable")
 	}
+}
+
+type recordingRunnable struct {
+	name       string
+	events     *[]string
+	startError error
+}
+
+func (r *recordingRunnable) Start(_ context.Context, _ func(context.Context)) error {
+	*r.events = append(*r.events, "start:"+r.name)
+	return r.startError
+}
+
+func (r *recordingRunnable) Stop() {
+	*r.events = append(*r.events, "stop:"+r.name)
+}
+
+func TestRunnableGroup(t *testing.T) {
+	t.Run("start order and reverse stop order", func(t *testing.T) {
+		var group RunnableGroup
+		var events []string
+		for _, name := range []string{"first", "second", "third"} {
+			group.add(name, nil, &recordingRunnable{name: name, events: &events})
+		}
+
+		if err := group.Start(t.Context()); err != nil {
+			t.Fatalf("Start failed: %v", err)
+		}
+		if want := []string{"start:first", "start:second", "start:third"}; !slices.Equal(events, want) {
+			t.Fatalf("events after Start = %v, want %v", events, want)
+		}
+		if err := group.Start(t.Context()); err == nil {
+			t.Fatal("expected second Start to fail")
+		}
+
+		group.Stop()
+		want := []string{"start:first", "start:second", "start:third", "stop:third", "stop:second", "stop:first"}
+		if !slices.Equal(events, want) {
+			t.Fatalf("events after Stop = %v, want %v", events, want)
+		}
+		if err := group.Start(t.Context()); err == nil {
+			t.Fatal("expected Start after Stop to fail")
+		}
+	})
+
+	t.Run("reverse stop waits and Stop twice", func(t *testing.T) {
+		var group RunnableGroup
+		var mu sync.Mutex
+		var stopped []string
+		names := []string{"first", "second", "third"}
+		entered := make([]chan struct{}, len(names))
+
+		for i, name := range names {
+			ready := make(chan struct{})
+			entered[i] = ready
+			group.Add(name, func(ctx context.Context) {
+				close(ready)
+				<-ctx.Done()
+				mu.Lock()
+				stopped = append(stopped, name)
+				mu.Unlock()
+			})
+		}
+
+		if err := group.Start(t.Context()); err != nil {
+			t.Fatalf("Start failed: %v", err)
+		}
+		for i, ready := range entered {
+			select {
+			case <-ready:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("timed out waiting for %s to enter", names[i])
+			}
+		}
+
+		group.Stop()
+		group.Stop()
+		if want := []string{"third", "second", "first"}; !slices.Equal(stopped, want) {
+			t.Fatalf("stop order = %v, want %v", stopped, want)
+		}
+	})
+
+	t.Run("unwind on failing start", func(t *testing.T) {
+		var group RunnableGroup
+		var events []string
+		injectedError := errors.New("boom")
+
+		group.add("first", nil, &recordingRunnable{name: "first", events: &events})
+		group.add("second", nil, &recordingRunnable{name: "second", events: &events})
+		group.add("third", nil, &recordingRunnable{name: "third", events: &events, startError: injectedError})
+		group.add("fourth", nil, &recordingRunnable{name: "fourth", events: &events})
+
+		err := group.Start(t.Context())
+		if !errors.Is(err, injectedError) || !strings.Contains(err.Error(), "third") {
+			t.Fatalf("Start error = %v, want wrapped %v naming third", err, injectedError)
+		}
+		if want := []string{"start:first", "start:second", "start:third", "stop:second", "stop:first"}; !slices.Equal(events, want) {
+			t.Fatalf("events after failed Start = %v, want %v", events, want)
+		}
+
+		// Also verify real Runnables unwind in reverse order and tolerate Stop after failed Start.
+		var realGroup RunnableGroup
+		var mu sync.Mutex
+		var stopped []string
+		fourthRan := false
+		for _, name := range []string{"first", "second"} {
+			realGroup.Add(name, func(ctx context.Context) {
+				<-ctx.Done()
+				mu.Lock()
+				stopped = append(stopped, name)
+				mu.Unlock()
+			})
+		}
+		realGroup.Add("third", nil)
+		realGroup.Add("fourth", func(ctx context.Context) { fourthRan = true })
+
+		if err := realGroup.Start(t.Context()); err == nil || !strings.Contains(err.Error(), "third") {
+			t.Fatalf("Start error = %v, want error naming third", err)
+		}
+		if want := []string{"second", "first"}; !slices.Equal(stopped, want) {
+			t.Fatalf("unwind stop order = %v, want %v", stopped, want)
+		}
+		if fourthRan {
+			t.Fatal("expected component after failing component not to run")
+		}
+		realGroup.Stop()
+		realGroup.Stop()
+	})
 }

@@ -232,7 +232,6 @@ type serverDiskLimits struct {
 
 // stagingDrain coordinates background draining of staged writes across volumes.
 type stagingDrain struct {
-	Runnable
 	// wake signals the drainLoop goroutine to evaluate staging marks. Requires no lock.
 	wake chan struct{}
 	// loopDone is closed when drainLoop exits. Requires no lock.
@@ -318,8 +317,8 @@ type Server struct {
 	// evictor coordinates background eviction of uploaded packs in the local cache across volumes.
 	evictor packCacheEvictor
 
-	// indexRefresh coordinates the startup background blob index refresh.
-	indexRefresh Runnable
+	// background owns the server's background Runnables (drain, evictor, indexRefresh).
+	background RunnableGroup
 
 	flushTicker *time.Ticker
 	stopFlush   chan struct{}
@@ -628,6 +627,9 @@ func NewServer(backend ObjectStorageBackend, opts ...ServerOption) *Server {
 		},
 	}
 	s.diskLimits.spaceAvailable = sync.NewCond(&s.diskLimits.mu)
+	s.background.Add("drain", s.drainLoop)
+	s.background.Add("evictor", s.evictorLoop)
+	s.background.Add("indexRefresh", s.refreshBlobIndexes)
 	for _, opt := range opts {
 		opt(s)
 	}
@@ -803,16 +805,7 @@ func (s *Server) getOrCreateVolume(ctx context.Context, volumeID string) (*Volum
 // Returns an error if called more than once or after the server is closed.
 // Requires no locks held.
 func (s *Server) Start(ctx context.Context) error {
-	if err := s.drain.Start(ctx, s.drainLoop); err != nil {
-		return fmt.Errorf("server %w", err)
-	}
-	if err := s.evictor.Start(ctx, s.evictorLoop); err != nil {
-		s.drain.Stop()
-		return fmt.Errorf("server %w", err)
-	}
-	if err := s.indexRefresh.Start(ctx, s.refreshBlobIndexes); err != nil {
-		s.evictor.Stop()
-		s.drain.Stop()
+	if err := s.background.Start(ctx); err != nil {
 		return fmt.Errorf("server %w", err)
 	}
 	return nil
@@ -846,9 +839,7 @@ func (s *Server) Close() error {
 	var ran bool
 	s.closeOnce.Do(func() {
 		ran = true
-		s.indexRefresh.Stop()
-		s.drain.Stop()
-		s.evictor.Stop()
+		s.background.Stop()
 
 		if err := s.StopPeriodicFlush(); err != nil {
 			errs = append(errs, err)
@@ -951,9 +942,7 @@ func (s *Server) BeginShutdown() {
 func (s *Server) Shutdown(ctx context.Context, attemptTimeout, retryInterval time.Duration) error {
 	s.BeginShutdown()
 	s.stopPeriodicFlushLoop()
-	s.indexRefresh.Stop()
-	s.drain.Stop()
-	s.evictor.Stop()
+	s.background.Stop()
 
 	s.mu.RLock()
 	pending := make([]*Volume, 0, len(s.volumes))

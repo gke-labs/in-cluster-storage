@@ -27,7 +27,6 @@ import (
 
 // packCacheEvictor coordinates background eviction of uploaded packs in the local cache across volumes.
 type packCacheEvictor struct {
-	Runnable
 	// wake signals the evictorLoop goroutine to evaluate local pack cache targets. Requires no lock.
 	wake chan struct{}
 }
