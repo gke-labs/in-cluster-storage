@@ -23,6 +23,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -42,9 +43,9 @@ func TestListSegmentsFromBackend(t *testing.T) {
 	backend := inmemorystorage.New()
 
 	// 1. Initial list on empty backend
-	segs, lastPos, err := ListSegmentsFromBackend(ctx, backend)
+	segs, lastPos, err := listSegmentsFromBackend(ctx, backend)
 	if err != nil {
-		t.Fatalf("ListSegmentsFromBackend on empty backend failed: %v", err)
+		t.Fatalf("listSegmentsFromBackend on empty backend failed: %v", err)
 	}
 	if len(segs) != 0 {
 		t.Errorf("expected 0 segments, got %d", len(segs))
@@ -67,14 +68,14 @@ func TestListSegmentsFromBackend(t *testing.T) {
 		}
 	}
 
-	segs, lastPos, err = ListSegmentsFromBackend(ctx, backend)
+	segs, lastPos, err = listSegmentsFromBackend(ctx, backend)
 	if err != nil {
-		t.Fatalf("ListSegmentsFromBackend failed: %v", err)
+		t.Fatalf("listSegmentsFromBackend failed: %v", err)
 	}
 	if len(segs) != 3 {
 		t.Fatalf("expected 3 segments, got %d: %+v", len(segs), segs)
 	}
-	if segs[0] != seg1 || segs[1] != seg2 || segs[2] != seg3 {
+	if segs[0].key != seg1 || segs[1].key != seg2 || segs[2].key != seg3 {
 		t.Errorf("unexpected segment ordering: %+v", segs)
 	}
 	if lastPos != 1500 {
@@ -367,4 +368,74 @@ func TestTail_ShortRemoteSealedObjectFails(t *testing.T) {
 		}
 		assertTailSequences(t, tailStream, 1, 2, 5)
 	})
+}
+
+func TestDeriveSegmentRecords(t *testing.T) {
+	payload := []byte("rec")
+	recordSize := int64(wal.LogHeaderSize + len(payload))
+	segmentSize := func(count int) int64 { return int64(wal.SegmentHeaderSize) + int64(count)*recordSize }
+	makeRecords := func(positions ...uint64) []*wal.LogRecord {
+		records := make([]*wal.LogRecord, len(positions))
+		for i, position := range positions {
+			records[i] = &wal.LogRecord{Position: position, StreamSeq: position, Payload: payload}
+		}
+		return records
+	}
+
+	local := makeRecords(4, 5, 6, 8, 9, 10)
+	cases := []struct {
+		name        string
+		records     []*wal.LogRecord
+		segment     discoveredSegment
+		wantDerived []uint64
+	}{
+		{"empty local", nil, discoveredSegment{firstPosition: 4, lastPosition: 6, size: segmentSize(3)}, nil},
+		{"exact range", local, discoveredSegment{firstPosition: 4, lastPosition: 6, size: segmentSize(3)}, []uint64{4, 5, 6}},
+		{"single record", local, discoveredSegment{firstPosition: 5, lastPosition: 5, size: segmentSize(1)}, []uint64{5}},
+		{"fewer records in object (fsync hole)", local, discoveredSegment{firstPosition: 4, lastPosition: 6, size: segmentSize(2)}, nil},
+		{"empty object", local, discoveredSegment{firstPosition: 4, lastPosition: 6, size: 0}, nil},
+		{"truncated object", local, discoveredSegment{firstPosition: 4, lastPosition: 6, size: segmentSize(3) - 1}, nil},
+		{"straddles head", local, discoveredSegment{firstPosition: 3, lastPosition: 5, size: segmentSize(3)}, nil},
+		{"straddles tail", local, discoveredSegment{firstPosition: 9, lastPosition: 11, size: segmentSize(3)}, nil},
+		{"spans local gap", local, discoveredSegment{firstPosition: 5, lastPosition: 8, size: segmentSize(4)}, nil},
+		{"after gap", local, discoveredSegment{firstPosition: 8, lastPosition: 10, size: segmentSize(3)}, []uint64{8, 9, 10}},
+		{"invalid range", local, discoveredSegment{firstPosition: 6, lastPosition: 4, size: segmentSize(1)}, nil},
+		{"overflow range", local, discoveredSegment{firstPosition: 4, lastPosition: ^uint64(0), size: segmentSize(1)}, nil},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			derived, ok := deriveSegmentRecords(testCase.records, testCase.segment)
+			if len(testCase.wantDerived) == 0 {
+				if ok {
+					t.Fatalf("expected fetch, got derived %d records", len(derived))
+				}
+				return
+			}
+			if !ok {
+				t.Fatalf("expected derive %v, got fetch", testCase.wantDerived)
+			}
+			got := make([]uint64, len(derived))
+			for i, record := range derived {
+				got[i] = record.Position
+			}
+			if !reflect.DeepEqual(got, testCase.wantDerived) {
+				t.Errorf("derived positions = %v, want %v", got, testCase.wantDerived)
+			}
+		})
+	}
+
+	for _, orderCase := range []struct {
+		name       string
+		records    []*wal.LogRecord
+		wantReason string
+	}{
+		{"ordered", local, ""},
+		{"duplicate", makeRecords(1, 2, 2, 3), "duplicate_position"},
+		{"out_of_order", makeRecords(1, 3, 2), "out_of_order"},
+		{"zero", makeRecords(0, 1), "zero_position"},
+	} {
+		if ok, reason := localRecordsOrdered(orderCase.records); ok != (orderCase.wantReason == "") || reason != orderCase.wantReason {
+			t.Errorf("localRecordsOrdered(%s) = (%v, %q), want (%v, %q)", orderCase.name, ok, reason, orderCase.wantReason == "", orderCase.wantReason)
+		}
+	}
 }

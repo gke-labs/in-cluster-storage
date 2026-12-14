@@ -39,16 +39,24 @@ const (
 	attributeStartupListSegments      = "wal.startup.list_segments.segments"
 )
 
-// ListSegmentsFromBackend lists all segment objects in permanent storage under streams/wal/segments/,
-// sorted in ascending order by start position. It returns the list of segment object keys
-// and the highest last_position across all discovered segments (0 if no segments exist).
-func ListSegmentsFromBackend(ctx context.Context, backend objectstore.Backend) (keys []string, lastPos uint64, err error) {
+type discoveredSegment struct {
+	key           string
+	firstPosition uint64
+	lastPosition  uint64
+	size          int64
+}
+
+// listSegmentsFromBackend lists all segment objects in permanent storage under
+// streams/wal/segments/, sorted in ascending order by start position. It
+// returns the discovered segments (with parsed position range and byte size)
+// and the highest last position across all discovered segments (0 if none).
+func listSegmentsFromBackend(ctx context.Context, backend objectstore.Backend) (segments []discoveredSegment, lastPos uint64, err error) {
 	ctx, span := scoped.StartSpan(ctx, spanStartupListSegments)
 	var objectsListed int64
 	defer func() {
 		span.SetAttributes(
 			attribute.Int64(attributeStartupListObjectsListed, objectsListed),
-			attribute.Int64(attributeStartupListSegments, int64(len(keys))),
+			attribute.Int64(attributeStartupListSegments, int64(len(segments))),
 		)
 		scoped.EndSpan(span, &err)
 	}()
@@ -59,46 +67,94 @@ func ListSegmentsFromBackend(ctx context.Context, backend objectstore.Backend) (
 	}
 	objectsListed = int64(len(entries))
 
-	type segEntry struct {
-		key      string
-		firstPos uint64
-		lastPos  uint64
-	}
-
-	var validEntries []segEntry
-	var maxLastPos uint64
-
+	var maxLastPosition uint64
 	for _, entry := range entries {
 		if !strings.HasPrefix(entry.Key, SegmentsPrefix) || !strings.HasSuffix(entry.Key, ".wal") {
 			continue
 		}
-		firstPos, lastPos, err := wal.ParseSegmentPath(entry.Key)
+		firstPosition, lastPosition, err := wal.ParseSegmentPath(entry.Key)
 		if err != nil {
 			continue
 		}
-		validEntries = append(validEntries, segEntry{
-			key:      entry.Key,
-			firstPos: firstPos,
-			lastPos:  lastPos,
+		segments = append(segments, discoveredSegment{
+			key:           entry.Key,
+			firstPosition: firstPosition,
+			lastPosition:  lastPosition,
+			size:          entry.Size,
 		})
-		if lastPos > maxLastPos {
-			maxLastPos = lastPos
+		if lastPosition > maxLastPosition {
+			maxLastPosition = lastPosition
 		}
 	}
 
-	sort.Slice(validEntries, func(i, j int) bool {
-		if validEntries[i].firstPos != validEntries[j].firstPos {
-			return validEntries[i].firstPos < validEntries[j].firstPos
+	sort.Slice(segments, func(i, j int) bool {
+		if segments[i].firstPosition != segments[j].firstPosition {
+			return segments[i].firstPosition < segments[j].firstPosition
 		}
-		return validEntries[i].lastPos < validEntries[j].lastPos
+		return segments[i].lastPosition < segments[j].lastPosition
 	})
 
-	sortedKeys := make([]string, len(validEntries))
-	for i, entry := range validEntries {
-		sortedKeys[i] = entry.key
+	return segments, maxLastPosition, nil
+}
+
+// localRecordsOrdered reports whether localRecords have positive positions in
+// strictly ascending order. When false, it returns a short reason for telemetry
+// and callers must fetch from the store.
+func localRecordsOrdered(localRecords []*wal.LogRecord) (bool, string) {
+	for i, record := range localRecords {
+		if record.Position == 0 {
+			return false, "zero_position"
+		}
+		if i > 0 {
+			if record.Position == localRecords[i-1].Position {
+				return false, "duplicate_position"
+			}
+			if record.Position < localRecords[i-1].Position {
+				return false, "out_of_order"
+			}
+		}
+	}
+	return true, ""
+}
+
+// deriveSegmentRecords returns the contiguous slice of localRecords covering
+// segment's [firstPosition, lastPosition] range when localRecords (assumed
+// strictly ascending and positive) holds every position in the range and
+// encodes to segment.size bytes. Anything else returns (nil, false).
+//
+// Derivation compares positions and encoded byte sizes, not record contents, so
+// it relies on single ownership: at most one WAL buffer writer owns the data
+// directory and object store prefix.
+func deriveSegmentRecords(localRecords []*wal.LogRecord, segment discoveredSegment) ([]*wal.LogRecord, bool) {
+	if len(localRecords) == 0 || segment.firstPosition == 0 || segment.lastPosition < segment.firstPosition {
+		return nil, false
 	}
 
-	return sortedKeys, maxLastPos, nil
+	startIndex := sort.Search(len(localRecords), func(i int) bool {
+		return localRecords[i].Position >= segment.firstPosition
+	})
+	if startIndex >= len(localRecords) || localRecords[startIndex].Position != segment.firstPosition {
+		return nil, false
+	}
+
+	distance := segment.lastPosition - segment.firstPosition
+	if distance > uint64(len(localRecords)-startIndex-1) {
+		return nil, false
+	}
+	endIndex := startIndex + int(distance)
+	if localRecords[endIndex].Position != segment.lastPosition {
+		return nil, false
+	}
+
+	matched := localRecords[startIndex : endIndex+1]
+	expectedSize := int64(wal.SegmentHeaderSize)
+	for _, record := range matched {
+		expectedSize += int64(wal.LogHeaderSize + len(record.Payload))
+	}
+	if segment.size != expectedSize {
+		return nil, false
+	}
+	return matched, true
 }
 
 // ReadSegmentFromBackend reads and decodes all LogRecords from a segment path in object storage.

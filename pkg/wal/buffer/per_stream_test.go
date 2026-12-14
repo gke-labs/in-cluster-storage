@@ -926,9 +926,25 @@ func (r *retentionBackend) DeleteObject(ctx context.Context, bucket, key string)
 	return r.Backend.DeleteObject(ctx, bucket, key)
 }
 
+func removeLocalLogFiles(t *testing.T, dataDir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dataDir)
+	if err != nil {
+		t.Fatalf("failed to read %s: %v", dataDir, err)
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasPrefix(entry.Name(), "log-") && strings.HasSuffix(entry.Name(), ".wal") {
+			if err := os.Remove(filepath.Join(dataDir, entry.Name())); err != nil {
+				t.Fatalf("failed to remove local log %s: %v", entry.Name(), err)
+			}
+		}
+	}
+}
+
 // TestBufferRestart_ReadsOnlyUncoveredSegments tests that a buffer restart with N aggregated segments,
-// most covered by sealed per-stream files, reads ONLY the uncovered tail during startup recovery,
-// while preserving unsealed streams, and that a fresh data dir reads every segment.
+// most covered by sealed per-stream files, derives uncovered segments locally when the local log
+// survives, reads ONLY the uncovered tail when local log files are absent but coverage.json survives,
+// while preserving unsealed streams, and reads every segment on a fresh data dir.
 func TestBufferRestart_ReadsOnlyUncoveredSegments(t *testing.T) {
 	ctx := t.Context()
 	baseBackend := inmemorystorage.New()
@@ -987,7 +1003,35 @@ func TestBufferRestart_ReadsOnlyUncoveredSegments(t *testing.T) {
 		t.Fatalf("server 1 close failed: %v", err)
 	}
 
-	// 2. Restart on the SAME dataDir: coverage.json exists, skips 8 covered segments, reads only 2 uncovered
+	// 2a. Restart on the SAME dataDir with local log intact: 8 skipped by coverage.json, 2 derived locally (0 fetches)
+	countingLocal := &countingSegmentBackend{Backend: retBackend}
+	srvLocal, err := NewServer(ctx, ServerConfig{
+		Backend:       countingLocal,
+		DataDir:       dataDir1,
+		FlushInterval: 10 * time.Second,
+		BatchMaxDelay: 1 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("failed to create local-derived server: %v", err)
+	}
+	if got := countingLocal.readSegmentCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 ReadSegmentFromBackend calls when local log holds uncovered tail, got %d", got)
+	}
+	if srvLocal.lastFlushedPosition != 120 {
+		t.Errorf("expected lastFlushedPosition 120, got %d", srvLocal.lastFlushedPosition)
+	}
+	if stA := mustGetOrCreateStream(t, ctx, srvLocal, streamIDA); stA.witnessSeq != 100 || stA.s3Seq != 100 {
+		t.Errorf("expected stream A witnessSeq=100 s3Seq=100, got witnessSeq=%d s3Seq=%d", stA.witnessSeq, stA.s3Seq)
+	}
+	if stB := srvLocal.streams[streamIDB.String()]; stB == nil || stB.witnessSeq != 20 || stB.s3Seq != 20 {
+		t.Errorf("expected stream B witnessSeq=20 s3Seq=20, got %+v", stB)
+	}
+	if err := srvLocal.Close(); err != nil {
+		t.Fatalf("local-derived server close failed: %v", err)
+	}
+
+	// 2b. Restart on the SAME dataDir after local log files are gone: coverage.json skips 8 covered segments, reads only 2 uncovered
+	removeLocalLogFiles(t, dataDir1)
 	counting1 := &countingSegmentBackend{Backend: retBackend}
 	srv2, err := NewServer(ctx, ServerConfig{
 		Backend:       counting1,
@@ -1136,8 +1180,9 @@ func TestBufferRestart_InterleavedUnsealedStreamNotSkipped(t *testing.T) {
 		t.Fatalf("server 1 close failed: %v", err)
 	}
 
-	// Restart on the same dataDir: because Stream B has unsealed records from pos 2,
-	// covered position must be 0 and all 5 segments must be read.
+	// Remove local WAL files so restart exercises coverage.json rather than local derivation.
+	// Because Stream B has unsealed records from pos 2, covered position must be 0 and all 5 segments must be read.
+	removeLocalLogFiles(t, dataDir)
 	counting := &countingSegmentBackend{Backend: retBackend}
 	srv2, err := NewServer(ctx, ServerConfig{
 		Backend:       counting,

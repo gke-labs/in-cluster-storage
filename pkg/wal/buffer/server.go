@@ -72,6 +72,8 @@ const (
 	attributeFlushTrigger          = "wal.flush.trigger"
 	attributeReadSegmentsRead      = "wal.startup.read_segments.segments_read"
 	attributeReadSegmentsSkipped   = "wal.startup.read_segments.segments_skipped"
+	attributeReadSegmentsDerived   = "wal.startup.read_segments.segments_derived"
+	attributeReadSegmentsRejected  = "wal.startup.read_segments.local_log_rejected"
 	attributeReadSegmentsBytesRead = "wal.startup.read_segments.bytes_read"
 	attributeReadSegmentsRecords   = "wal.startup.read_segments.records"
 	attributeScanLocalFiles        = "wal.startup.scan_local_segments.files"
@@ -451,10 +453,30 @@ func NewServer(ctx context.Context, cfg ServerConfig) (server *Server, err error
 	dataDir := cfg.DataDir
 
 	// 1. Discover existing segments from backend
-	discoveredSegments, lastFlushedPos, err := ListSegmentsFromBackend(ctx, cfg.Backend)
+	discoveredSegments, lastFlushedPos, err := listSegmentsFromBackend(ctx, cfg.Backend)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list segments from backend: %w", err)
 	}
+
+	// 2. Setup local segment store and recover local segments before reading
+	// backend segments so segments already present in the local log can be
+	// derived without fetching them from object storage.
+	var scanOpts []wal.ScanOption
+	if cfg.AcceptUnversioned {
+		scanOpts = append(scanOpts, wal.WithAcceptUnversioned(true))
+	}
+	if cfg.NoFsync {
+		scanOpts = append(scanOpts, wal.WithNoFsync(true))
+	}
+	localStore, localRecords, localWatermarks, localMaxPos, err := scanLocalSegments(ctx, dataDir, cfg.FlushBytes, lastFlushedPos, scanOpts)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if localStore != nil {
+			errutil.CloseAndLog(localStore, "local segment store")
+		}
+	}()
 
 	streamStore := NewStreamStore(dataDir, cfg.Backend, cfg.StreamSealInterval, cfg.StreamSealBytes)
 	defer func() {
@@ -468,20 +490,7 @@ func NewServer(ctx context.Context, cfg ServerConfig) (server *Server, err error
 		streamStore.SetAcceptUnversioned(true)
 	}
 
-	allDiscoveredRecords, backendWatermarks, err := readBackendSegments(ctx, cfg.Backend, streamStore, discoveredSegments, cfg.AcceptUnversioned)
-	if err != nil {
-		return nil, err
-	}
-
-	// 2. Setup local segment store and recover local segments
-	var scanOpts []wal.ScanOption
-	if cfg.AcceptUnversioned {
-		scanOpts = append(scanOpts, wal.WithAcceptUnversioned(true))
-	}
-	if cfg.NoFsync {
-		scanOpts = append(scanOpts, wal.WithNoFsync(true))
-	}
-	localStore, localRecords, localWatermarks, localMaxPos, err := scanLocalSegments(ctx, dataDir, cfg.FlushBytes, lastFlushedPos, scanOpts)
+	allDiscoveredRecords, backendWatermarks, err := readBackendSegments(ctx, cfg.Backend, streamStore, discoveredSegments, localRecords, cfg.AcceptUnversioned)
 	if err != nil {
 		return nil, err
 	}
@@ -508,10 +517,16 @@ func NewServer(ctx context.Context, cfg ServerConfig) (server *Server, err error
 			sid, lHead, fHead, watermark)
 	}
 
-	// StreamStore recovery receives backend segments first, then the local log.
-	// When the same stream sequence appears more than once, the first occurrence
-	// wins during stream store recovery.
-	allDiscoveredRecords = append(allDiscoveredRecords, localRecords...)
+	// StreamStore recovery receives fetched backend segments first, then the
+	// local log. Segments derived from the local log are already in
+	// localRecords, so each record is passed once. When the same stream
+	// sequence appears more than once, the first occurrence wins during stream
+	// store recovery.
+	if len(allDiscoveredRecords) == 0 {
+		allDiscoveredRecords = localRecords
+	} else {
+		allDiscoveredRecords = append(allDiscoveredRecords, localRecords...)
+	}
 	if err := streamStore.Recover(ctx, allDiscoveredRecords); err != nil {
 		klog.Warningf("Error during stream store recovery: %v", err)
 	}
@@ -532,6 +547,11 @@ func NewServer(ctx context.Context, cfg ServerConfig) (server *Server, err error
 		}
 	}
 
+	flushedSegments := make([]string, len(discoveredSegments))
+	for i, segment := range discoveredSegments {
+		flushedSegments[i] = segment.key
+	}
+
 	s := &Server{
 		cfg:                 cfg,
 		backend:             cfg.Backend,
@@ -540,7 +560,7 @@ func NewServer(ctx context.Context, cfg ServerConfig) (server *Server, err error
 		holderStore:         holderStore,
 		lastPosition:        localMaxPos,
 		lastFlushedPosition: lastFlushedPos,
-		flushedSegments:     discoveredSegments,
+		flushedSegments:     flushedSegments,
 		streams:             make(map[string]*streamState),
 		streamStore:         streamStore,
 		localStore:          localStore,
@@ -585,29 +605,47 @@ func NewServer(ctx context.Context, cfg ServerConfig) (server *Server, err error
 
 	s.dataDirectoryLock = dataDirectoryLock
 	dataDirectoryLock = nil
+	localStore = nil
 	streamStore = nil
 
 	return s, nil
+}
+
+func updateWatermarks(watermarks map[string]uint64, records []*wal.LogRecord) {
+	for _, record := range records {
+		streamID := record.StreamID.String()
+		if record.StreamSeq > watermarks[streamID] {
+			watermarks[streamID] = record.StreamSeq
+		}
+	}
 }
 
 func readBackendSegments(
 	ctx context.Context,
 	backend objectstore.Backend,
 	streamStore *StreamStore,
-	discoveredSegments []string,
+	discoveredSegments []discoveredSegment,
+	localRecords []*wal.LogRecord,
 	acceptUnversioned bool,
 ) (records []*wal.LogRecord, watermarks map[string]uint64, err error) {
 	ctx, span := scoped.StartSpan(ctx, spanStartupReadSegments)
 	var segmentsRead atomic.Int64
 	var segmentsSkipped int64
+	var segmentsDerived int64
+	var localLogRejected string
 	var bytesRead atomic.Int64
 	defer func() {
-		span.SetAttributes(
+		attributes := []attribute.KeyValue{
 			attribute.Int64(attributeReadSegmentsRead, segmentsRead.Load()),
 			attribute.Int64(attributeReadSegmentsSkipped, segmentsSkipped),
+			attribute.Int64(attributeReadSegmentsDerived, segmentsDerived),
 			attribute.Int64(attributeReadSegmentsBytesRead, bytesRead.Load()),
 			attribute.Int64(attributeReadSegmentsRecords, int64(len(records))),
-		)
+		}
+		if localLogRejected != "" {
+			attributes = append(attributes, attribute.String(attributeReadSegmentsRejected, localLogRejected))
+		}
+		span.SetAttributes(attributes...)
 		scoped.EndSpan(span, &err)
 	}()
 
@@ -616,18 +654,29 @@ func readBackendSegments(
 		return nil, nil, fmt.Errorf("failed to load stream coverage: %w", err)
 	}
 
+	usableLocalRecords := localRecords
+	if ok, reason := localRecordsOrdered(localRecords); !ok {
+		usableLocalRecords = nil
+		localLogRejected = reason
+	}
+
+	watermarks = make(map[string]uint64)
 	var segmentsToRead []string
-	for _, segmentPath := range discoveredSegments {
-		_, segmentLast, parseErr := wal.ParseSegmentPath(segmentPath)
-		if parseErr == nil && minCoveredPos > 0 && segmentLast <= minCoveredPos {
+	for _, segment := range discoveredSegments {
+		if minCoveredPos > 0 && segment.lastPosition <= minCoveredPos {
 			// Segment is fully covered by sealed per-stream files; skip reading from backend
 			segmentsSkipped++
 			continue
 		}
-		segmentsToRead = append(segmentsToRead, segmentPath)
+		if derivedRecords, ok := deriveSegmentRecords(usableLocalRecords, segment); ok {
+			segmentsDerived++
+			streamStore.TrackSegmentCoverage(segment.key, derivedRecords)
+			updateWatermarks(watermarks, derivedRecords)
+			continue
+		}
+		segmentsToRead = append(segmentsToRead, segment.key)
 	}
 
-	watermarks = make(map[string]uint64)
 	if len(segmentsToRead) == 0 {
 		return nil, watermarks, nil
 	}
@@ -676,12 +725,7 @@ func readBackendSegments(
 		segmentRecords := results[i]
 		streamStore.TrackSegmentCoverage(segmentPath, segmentRecords)
 		records = append(records, segmentRecords...)
-		for _, record := range segmentRecords {
-			streamID := record.StreamID.String()
-			if record.StreamSeq > watermarks[streamID] {
-				watermarks[streamID] = record.StreamSeq
-			}
-		}
+		updateWatermarks(watermarks, segmentRecords)
 	}
 
 	return records, watermarks, nil

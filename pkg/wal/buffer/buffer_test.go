@@ -230,9 +230,9 @@ func TestServerStartupReadOnlyUntilFlush(t *testing.T) {
 	}
 
 	// Verify no segments exist in backend on startup
-	segs, lastPos, err := ListSegmentsFromBackend(t.Context(), backend)
+	segs, lastPos, err := listSegmentsFromBackend(t.Context(), backend)
 	if err != nil {
-		t.Fatalf("ListSegmentsFromBackend failed: %v", err)
+		t.Fatalf("listSegmentsFromBackend failed: %v", err)
 	}
 	if len(segs) != 0 || lastPos != 0 {
 		t.Fatalf("expected 0 segments on startup, got %d (lastPos=%d)", len(segs), lastPos)
@@ -264,9 +264,9 @@ func TestServerStartupReadOnlyUntilFlush(t *testing.T) {
 	}
 
 	// Verify segment now exists in backend
-	segs, lastPos, err = ListSegmentsFromBackend(t.Context(), backend)
+	segs, lastPos, err = listSegmentsFromBackend(t.Context(), backend)
 	if err != nil {
-		t.Fatalf("ListSegmentsFromBackend failed: %v", err)
+		t.Fatalf("listSegmentsFromBackend failed: %v", err)
 	}
 	if len(segs) != 1 || lastPos != 1 {
 		t.Fatalf("expected 1 segment after flush with lastPos 1, got %d (lastPos=%d)", len(segs), lastPos)
@@ -452,7 +452,7 @@ func TestAppendGroupCommitAndFlush(t *testing.T) {
 	}
 
 	// Verify segments in backend
-	segs, lastPos, err := ListSegmentsFromBackend(t.Context(), backend)
+	segs, lastPos, err := listSegmentsFromBackend(t.Context(), backend)
 	if err != nil {
 		t.Fatalf("failed to list segments: %v", err)
 	}
@@ -894,9 +894,9 @@ func TestRestartWithoutFlush_WitnessWatermarkNoRegression(t *testing.T) {
 	}
 
 	// Verify no segments were flushed to object storage backend before restart
-	discovered, _, err := ListSegmentsFromBackend(ctx, backend)
+	discovered, _, err := listSegmentsFromBackend(ctx, backend)
 	if err != nil {
-		t.Fatalf("ListSegmentsFromBackend failed: %v", err)
+		t.Fatalf("listSegmentsFromBackend failed: %v", err)
 	}
 	if len(discovered) != 0 {
 		t.Fatalf("expected 0 flushed segments in backend after ungraceful stop, got %d: %v", len(discovered), discovered)
