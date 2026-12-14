@@ -3216,3 +3216,95 @@ func TestStageAndSync_SingleInFlightSyncRuleFailsLoudly(t *testing.T) {
 	volume.currentSync = nil
 	volume.stagingMu.Unlock()
 }
+
+func TestStageAndSync_ExtendSmallFileDuringInFlightSync(t *testing.T) {
+	ctx := t.Context()
+	backend := newRecordingBackend(NewMemoryBackend())
+	server := NewTestServer(t, backend)
+	const volumeID = "test-extend-small-during-sync"
+
+	fileResponse, err := testCreateFile(ctx, server, volumeID, "/f", 0644, nil, 0, 0)
+	if err != nil || fileResponse.GetError() != 0 {
+		t.Fatalf("CreateFile /f failed: err=%v code=%d", err, fileResponse.GetError())
+	}
+	fileInode := fileResponse.GetAttr().GetInode().GetIno()
+
+	otherResponse, err := testCreateFile(ctx, server, volumeID, "/other", 0644, nil, 0, 0)
+	if err != nil || otherResponse.GetError() != 0 {
+		t.Fatalf("CreateFile /other failed: err=%v code=%d", err, otherResponse.GetError())
+	}
+	otherInode := otherResponse.GetAttr().GetInode().GetIno()
+
+	volume, err := server.getOrCreateVolume(ctx, volumeID)
+	if err != nil {
+		t.Fatalf("getOrCreateVolume failed: %v", err)
+	}
+
+	initialData := bytes.Repeat([]byte("b"), 100)
+	if _, _, _, err := volume.WriteFile(ctx, fileInode, 0, initialData, pb.WriteMode_LAZY); err != nil {
+		t.Fatalf("initial WriteFile /f failed: %v", err)
+	}
+	otherData := bytes.Repeat([]byte("z"), 64*1024)
+	if _, _, _, err := volume.WriteFile(ctx, otherInode, 0, otherData, pb.WriteMode_LAZY); err != nil {
+		t.Fatalf("WriteFile /other failed: %v", err)
+	}
+
+	gateEntered, gateRelease := make(chan struct{}, 1), make(chan struct{})
+	backend.setGate(gateEntered, gateRelease)
+	fsyncDone := make(chan error, 1)
+	go func() { fsyncDone <- volume.Fsync(ctx, fileInode) }()
+
+	select {
+	case <-gateEntered:
+	case err := <-fsyncDone:
+		t.Fatalf("Fsync finished before reaching upload gate: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Fsync upload gate")
+	}
+
+	const extensionOffset = int64(177_148)
+	extensionData := bytes.Repeat([]byte("a"), 4096)
+	_, _, _, writeError := volume.WriteFile(ctx, fileInode, extensionOffset, extensionData, pb.WriteMode_LAZY)
+
+	backend.setGate(nil, nil)
+	close(gateRelease)
+	if writeError != nil {
+		t.Fatalf("WriteFile extending /f during sync failed: %v", writeError)
+	}
+	if err := <-fsyncDone; err != nil {
+		t.Fatalf("first Fsync failed: %v", err)
+	}
+	if err := volume.Fsync(ctx, fileInode); err != nil {
+		t.Fatalf("second Fsync failed: %v", err)
+	}
+
+	expectedSize := extensionOffset + int64(len(extensionData))
+	data, totalSize, _, err := volume.ReadFile(ctx, fileInode, 0, expectedSize)
+	if err != nil {
+		t.Fatalf("ReadFile failed: %v", err)
+	}
+	if totalSize != expectedSize {
+		t.Fatalf("totalSize = %d, want %d", totalSize, expectedSize)
+	}
+
+	expected := make([]byte, expectedSize)
+	copy(expected[:len(initialData)], initialData)
+	copy(expected[extensionOffset:], extensionData)
+	if !bytes.Equal(data, expected) {
+		t.Fatalf("ReadFile mismatch: prefix=%q extension=%q",
+			string(data[:10]), string(data[extensionOffset:extensionOffset+10]))
+	}
+
+	manifest, err := volume.GetManifest(ctx, fileInode)
+	if err != nil {
+		t.Fatalf("GetManifest failed: %v", err)
+	}
+	if len(manifest.GetInlineData()) > 0 {
+		t.Fatalf("GetManifest returned %d bytes of inline data alongside chunks %v",
+			len(manifest.GetInlineData()), manifest.GetChunkSha256())
+	}
+	chunkSHAs := manifest.GetChunkSha256()
+	if len(chunkSHAs) != 3 || chunkSHAs[0] == "" || chunkSHAs[1] != "" || chunkSHAs[2] == "" {
+		t.Fatalf("GetManifest ChunkSha256 = %v, want [non-empty, empty, non-empty]", chunkSHAs)
+	}
+}

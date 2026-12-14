@@ -1400,18 +1400,6 @@ func (v *Volume) appendSyncRecordsLocked(
 	appendCtx, span := scoped.StartSpan(ctx, spanVolumeSyncAppend)
 	defer span.End()
 
-	chunkShas := make(map[uint64]map[int]string, len(snapshotChunks))
-	for ino, chunks := range snapshotChunks {
-		chunkShas[ino] = make(map[int]string, len(chunks))
-		sSize := snapshotSizes[ino]
-		if sSize <= v.maxInlineLen && len(chunks) <= 1 {
-			continue
-		}
-		for index, reference := range chunks {
-			chunkShas[ino][index] = reference.Entry.SHA256Hex()
-		}
-	}
-
 	tx := v.beginTxLocked("syncVolume")
 	var modifiedAttrs []*pb.EntryAttr
 
@@ -1455,14 +1443,11 @@ func (v *Volume) appendSyncRecordsLocked(
 			mtime = time.Now()
 		}
 
-		if newSize <= v.maxInlineLen && len(chunks) <= 1 {
-			var inlineData []byte
-			if reference0, ok := chunks[0]; ok {
-				var err error
-				inlineData, err = v.readStagedChunkBytes(appendCtx, reference0)
-				if err != nil {
-					return 0, 0, nil, fmt.Errorf("failed reading inline staged chunk: %w", err)
-				}
+		reference0, hasChunk0 := chunks[0]
+		if newSize <= v.maxInlineLen && newSize <= cs && len(chunks) == 1 && hasChunk0 {
+			inlineData, err := v.readStagedChunkBytes(appendCtx, reference0)
+			if err != nil {
+				return 0, 0, nil, fmt.Errorf("failed reading inline staged chunk: %w", err)
 			}
 			node.InlineData = inlineData
 			node.Chunks = nil
@@ -1485,17 +1470,38 @@ func (v *Volume) appendSyncRecordsLocked(
 				row.ManifestSha256 = ""
 			})
 		} else {
-			node.InlineData = nil
 			if node.Chunks == nil {
 				node.Chunks = make(map[uint32]string)
 			}
-			for idx := range chunks {
-				sha := chunkShas[ino][idx]
-				node.Chunks[uint32(idx)] = sha
+			// Promote committed inline data to chunk 0 when this sync does not
+			// overwrite index 0, so the inode never retains an inline row
+			// alongside chunk rows.
+			if len(node.InlineData) > 0 && !hasChunk0 {
+				inlineSha256 := fmt.Sprintf("%x", sha256.Sum256(node.InlineData))
+				if v.blobStore != nil {
+					if err := v.blobStore.PutBlobs(appendCtx, v.volumeID, v.now(), map[string]blob.ByteStream{
+						inlineSha256: blob.NewByteStreamFromBytes(node.InlineData),
+					}); err != nil {
+						return 0, 0, nil, fmt.Errorf("failed to upload promoted inline chunk: %w", err)
+					}
+				}
+				node.Chunks[0] = inlineSha256
 				if _, err := tx.Insert(appendCtx, &pb.FileChunk{
 					Ino:    proto.Uint64(ino),
-					Index:  proto.Uint32(uint32(idx)),
-					Sha256: sha,
+					Index:  proto.Uint32(0),
+					Sha256: inlineSha256,
+				}); err != nil {
+					return 0, 0, nil, fmt.Errorf("failed to log promoted inline FileChunk: %w", err)
+				}
+			}
+			node.InlineData = nil
+			for index, reference := range chunks {
+				sha256Hex := reference.Entry.SHA256Hex()
+				node.Chunks[uint32(index)] = sha256Hex
+				if _, err := tx.Insert(appendCtx, &pb.FileChunk{
+					Ino:    proto.Uint64(ino),
+					Index:  proto.Uint32(uint32(index)),
+					Sha256: sha256Hex,
 				}); err != nil {
 					return 0, 0, nil, fmt.Errorf("failed to log FileChunk: %w", err)
 				}
