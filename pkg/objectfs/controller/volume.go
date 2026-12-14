@@ -27,6 +27,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -840,6 +841,18 @@ func (v *Volume) dropPackReferenceLocked(packID uint64) {
 	}
 }
 
+// cleanupDeadScratchPacksLocked deletes un-uploaded, non-active scratch packs with no
+// remaining staged references.
+// Callers must hold v.stagingMu with v.currentSync == nil.
+func (v *Volume) cleanupDeadScratchPacksLocked(ctx context.Context) {
+	for packID, info := range v.packs {
+		if info.pack == v.activePack || info.state == packUploaded || info.state == packUploading || info.liveReferences > 0 {
+			continue
+		}
+		v.deletePackLocked(ctx, packID)
+	}
+}
+
 // finishRealSync completes an in-flight real sync operation.
 //
 // It acquires and releases v.stagingMu. Must be called WITHOUT v.stagingMu held.
@@ -858,19 +871,21 @@ func (v *Volume) dropPackReferenceLocked(packID uint64) {
 // For each chunk in snapshotChunks whose reference in v.stagedChunks has
 // not been overwritten by a newer write, it drops the reference via dropStagedChunkLocked
 // (lowering v.stagedBytes and the packfile's live references). It clears any prior
-// v.lastSyncError for those inodes.
+// v.lastSyncError for those inodes, and removes un-uploaded scratch packs with no remaining
+// references.
 //
 // Finally, it delegates to completeWaitersAndRearmLocked under v.stagingMu.
 //
 // Parameters:
+//   - ctx: sync context used for dead scratch pack cleanup.
 //   - operation: the syncOperation installed in v.currentSync when the sync began.
 //   - snapshotSeq: staging sequence number cutoff; waiters with waiter.seq <= snapshotSeq
 //     matching inodeFilter are completed.
-//   - err: the sync error (pack upload, metadata append, or commit wait), or nil on success.
+//   - err: the sync error (pack seal, upload, metadata append, or commit wait), or nil on success.
 //   - snapshotChunks: the staged chunks that were snapshot and processed by this sync.
 //   - pos: the WAL commit sequence number achieved by the sync (0 on failure), reported to waiters.
 //   - inodeFilter: optional set of target inode IDs restricting waiter completion (nil matches all).
-func (v *Volume) finishRealSync(operation *syncOperation, snapshotSeq uint64, err error, snapshotChunks map[uint64]map[int]stagedChunkReference, pos uint64, inodeFilter map[uint64]struct{}) error {
+func (v *Volume) finishRealSync(ctx context.Context, operation *syncOperation, snapshotSeq uint64, err error, snapshotChunks map[uint64]map[int]stagedChunkReference, pos uint64, inodeFilter map[uint64]struct{}) error {
 	v.stagingMu.Lock()
 	defer v.stagingMu.Unlock()
 
@@ -891,6 +906,9 @@ func (v *Volume) finishRealSync(operation *syncOperation, snapshotSeq uint64, er
 				}
 			}
 			delete(v.lastSyncError, ino)
+		}
+		if v.currentSync == nil {
+			v.cleanupDeadScratchPacksLocked(ctx)
 		}
 	}
 
@@ -914,7 +932,7 @@ func (v *Volume) finishRealSync(operation *syncOperation, snapshotSeq uint64, er
 // a syncOperation. If a real sync started after this empty sync released v.stagingMu,
 // finishEmptySync leaves v.currentSync intact (see Volume.currentSync).
 //
-// On failure (err != nil, e.g. from sealActivePackLocked or waitForSequence, with pos = 0):
+// On failure (err != nil, e.g. from waitForSequence or Flush, with pos = 0):
 // Unlike finishRealSync, it records nothing in v.lastSyncError.
 //
 // On success (err == nil):
@@ -924,7 +942,7 @@ func (v *Volume) finishRealSync(operation *syncOperation, snapshotSeq uint64, er
 // Parameters:
 //   - snapshotSeq: staging sequence number cutoff; waiters with waiter.seq <= snapshotSeq
 //     matching inodeFilter are completed.
-//   - err: the error encountered (e.g. from sealActivePackLocked or waitForSequence), or nil on success.
+//   - err: the error encountered (e.g. from waitForSequence or Flush), or nil on success.
 //   - pos: the stream position (v.Position(), or 0 on failure) delivered to completed waiters.
 //   - inodeFilter: optional set of target inode IDs restricting waiter completion (nil matches all).
 func (v *Volume) finishEmptySync(snapshotSeq uint64, err error, pos uint64, inodeFilter map[uint64]struct{}) error {
@@ -1201,6 +1219,8 @@ func (v *Volume) FsyncWithEpoch(ctx context.Context, inodeID uint64, blocking bo
 
 		requirePermanent := v.stream.ReplicationLevel() >= walclient.Permanent
 		if len(v.stagedChunks) == 0 {
+			v.activePack = nil
+			v.cleanupDeadScratchPacksLocked(ctx)
 			snapSeq := v.stagingSeq
 			pos := v.Position()
 			v.stagingMu.Unlock()
@@ -1282,23 +1302,52 @@ func (v *Volume) now() time.Time {
 	return time.Now()
 }
 
-func (v *Volume) sealActivePackLocked(ctx context.Context) error {
-	_, span := scoped.StartSpan(ctx, spanVolumeSyncSeal)
+func (v *Volume) isInlineSnapshot(size int64, chunks map[int]stagedChunkReference) bool {
+	return size <= v.maxInlineLen && len(chunks) <= 1
+}
+
+// prepareSyncPacks seals candidate packs holding at least one SHA-256 in liveSHAs
+// and returns the pack IDs to upload or await. Packs with no live chunk are skipped.
+// Must be called WITHOUT v.stagingMu held while v.currentSync pins candidate packs.
+func (v *Volume) prepareSyncPacks(ctx context.Context, candidatePackIDs []uint64, liveSHAs map[[32]byte]bool) ([]uint64, error) {
+	sealCtx, span := scoped.StartSpan(ctx, spanVolumeSyncSeal)
 	defer span.End()
 
-	if v.activePack != nil {
-		if err := v.activePack.Seal(ctx); err != nil {
-			return fmt.Errorf("failed to seal active pack: %w", err)
+	var packIDsToUpload []uint64
+	for _, packID := range candidatePackIDs {
+		v.stagingMu.Lock()
+		info := v.packs[packID]
+		var pack *blob.IncrementalPack
+		var state packState
+		if info != nil {
+			pack, state = info.pack, info.state
 		}
-		if info, ok := v.packs[v.activePackID]; ok {
-			info.sealedAt = v.now()
+		v.stagingMu.Unlock()
+		if pack == nil || state == packUploaded {
+			continue
 		}
-		v.activePack = nil
+		if !slices.ContainsFunc(pack.Entries(), func(entry blob.BlobEntry) bool { return liveSHAs[entry.SHA256] }) {
+			continue
+		}
+		if state != packUploading {
+			if err := pack.Seal(sealCtx); err != nil {
+				return nil, fmt.Errorf("failed to seal pack %d: %w", packID, err)
+			}
+			v.stagingMu.Lock()
+			if currentInfo, ok := v.packs[packID]; ok && currentInfo.sealedAt.IsZero() {
+				currentInfo.sealedAt = v.now()
+			}
+			v.stagingMu.Unlock()
+		}
+		packIDsToUpload = append(packIDsToUpload, packID)
 	}
-	return nil
+	return packIDsToUpload, nil
 }
 
 func (v *Volume) uploadPacks(ctx context.Context, packIDsToUpload []uint64) (int64, int64, error) {
+	if len(packIDsToUpload) == 0 {
+		return 0, 0, nil
+	}
 	uploadCtx, span := scoped.StartSpan(ctx, spanVolumeSyncUpload)
 	defer span.End()
 
@@ -1403,8 +1452,7 @@ func (v *Volume) appendSyncRecordsLocked(
 	chunkShas := make(map[uint64]map[int]string, len(snapshotChunks))
 	for ino, chunks := range snapshotChunks {
 		chunkShas[ino] = make(map[int]string, len(chunks))
-		sSize := snapshotSizes[ino]
-		if sSize <= v.maxInlineLen && len(chunks) <= 1 {
+		if v.isInlineSnapshot(snapshotSizes[ino], chunks) {
 			continue
 		}
 		for index, reference := range chunks {
@@ -1580,13 +1628,14 @@ func (v *Volume) waitForCommit(ctx context.Context, waitFn func(context.Context)
 // What a sync achieves:
 // Staged chunk payloads reside in packfiles on local disk, while v.stagedChunks holds
 // in-memory references. A sync commits these staged writes to durable storage:
-//   - Pack upload: It seals the active packfile and uploads un-uploaded sealed packfiles
-//     to the blob store (or marks them uploaded if no blob store is configured).
+//   - Pack upload: It seals and uploads candidate packfiles with at least one chunk referenced
+//     by a non-inline row of this sync (or marks them uploaded if no blob store is configured);
+//     packs with no live non-inline chunk are skipped and removed once unreferenced.
 //   - Metadata stream records: Under v.mu, it writes pb.FileChunk rows and updated pb.Inode rows
 //     (with updated size and mtime/ctime) for the inodes that had staged chunks, committed via
 //     commitTxLocked to the WAL metadata stream at commitSeq. For an inline file (newSize <= maxInlineLen
-//     and len(chunks) <= 1), the chunk row carries the bytes (read from the staged pack, which is
-//     still uploaded) and the inode records ContentSha256 in place of ManifestSha256; otherwise,
+//     and len(chunks) <= 1), the chunk row carries the bytes (read from the staged pack, uploaded
+//     only if needed) and the inode records ContentSha256 in place of ManifestSha256; otherwise,
 //     chunk rows carry hashes and the inode records ManifestSha256. Other metadata operations
 //     (e.g. CreateFile, SetAttr, Unlink) append their own records when they run; because the WAL
 //     stream is strictly ordered, both a real sync's commit wait and an empty sync's watermark wait
@@ -1609,13 +1658,11 @@ func (v *Volume) waitForCommit(ctx context.Context, waitFn func(context.Context)
 //   - Early failure: If the volume is closed or a sync is already in flight (v.currentSync != nil),
 //     it unlocks v.stagingMu and returns (0, err) immediately without touching waiters, v.currentSync,
 //     or v.syncCond.
-//   - Pack sealing failure: Unlocks v.stagingMu and delegates to finishEmptySync (pos = 0, nothing
-//     recorded in v.lastSyncError).
 //   - Empty-sync wait failure: If waitForSequence fails on an empty sync path, it delegates to
 //     finishEmptySync with the error and pos = 0.
 //   - Empty-sync flush failure: If v.stream.Flush fails on a permanent stream on an empty sync path,
 //     it delegates to finishEmptySync with the error and pos = 0.
-//   - Completion: On success or later failure (pack upload, metadata append, or durability wait),
+//   - Completion: On success or later failure (pack seal, upload, metadata append, or durability wait),
 //     it delegates to finishRealSync. On a failed durability wait, packfiles are uploaded and
 //     metadata records already committed and applied in memory while chunk references remain staged
 //     in v.stagedChunks, so a subsequent retry will append them again. See finishRealSync and
@@ -1627,7 +1674,7 @@ func (v *Volume) waitForCommit(ctx context.Context, waitFn func(context.Context)
 // It does not upload packfiles, append metadata records, or install v.currentSync. An empty sync
 // waits for v.Position() to reach the volume's durability level and returns that error if the wait
 // fails; on a permanent stream it then calls Flush and returns any error through finishEmptySync;
-// requirePermanent is not consulted; the seal-failure path neither waits nor flushes.
+// requirePermanent is not consulted.
 //
 // Concurrency rule:
 // executeSyncLocked refuses to start when a sync is in flight (v.currentSync != nil), and callers wait
@@ -1658,13 +1705,9 @@ func (v *Volume) executeSyncLocked(ctx context.Context, trigger pb.FsyncRequest_
 	)
 	defer syncSpan.End()
 
-	if err := v.sealActivePackLocked(syncCtx); err != nil {
-		snapSeq := v.stagingSeq
-		v.stagingMu.Unlock()
-		return 0, v.finishEmptySync(snapSeq, err, 0, inodeFilter)
-	}
-
 	if len(v.stagedChunks) == 0 {
+		v.activePack = nil
+		v.cleanupDeadScratchPacksLocked(syncCtx)
 		snapSeq := v.stagingSeq
 		pos := v.Position()
 		v.stagingMu.Unlock()
@@ -1722,8 +1765,17 @@ func (v *Volume) executeSyncLocked(ctx context.Context, trigger pb.FsyncRequest_
 	}
 
 	totalChunks := 0
-	for _, chunks := range snapshotChunks {
+	liveSHAs := make(map[[32]byte]bool)
+	snapshotPackIDs := make(map[uint64]bool)
+	for ino, chunks := range snapshotChunks {
 		totalChunks += len(chunks)
+		inline := v.isInlineSnapshot(snapshotSizes[ino], chunks)
+		for _, reference := range chunks {
+			snapshotPackIDs[reference.PackID] = true
+			if !inline {
+				liveSHAs[reference.Entry.SHA256] = true
+			}
+		}
 	}
 
 	syncingInodes := make(map[uint64]struct{}, len(snapshotChunks))
@@ -1737,27 +1789,36 @@ func (v *Volume) executeSyncLocked(ctx context.Context, trigger pb.FsyncRequest_
 	}
 	v.currentSync = operation
 
-	var packIDsToUpload []uint64
+	var candidatePackIDs []uint64
 	for packID, info := range v.packs {
-		if info.state != packUploaded {
-			packIDsToUpload = append(packIDsToUpload, packID)
+		if info.state == packUploaded || (inodeFilter != nil && !snapshotPackIDs[packID]) {
+			continue
 		}
+		if info.pack == v.activePack {
+			v.activePack = nil
+		}
+		candidatePackIDs = append(candidatePackIDs, packID)
 	}
-	sort.Slice(packIDsToUpload, func(i, j int) bool {
-		return packIDsToUpload[i] < packIDsToUpload[j]
+	sort.Slice(candidatePackIDs, func(i, j int) bool {
+		return candidatePackIDs[i] < candidatePackIDs[j]
 	})
 	v.stagingMu.Unlock()
 
+	packIDsToUpload, err := v.prepareSyncPacks(syncCtx, candidatePackIDs, liveSHAs)
+	if err != nil {
+		return 0, v.finishRealSync(syncCtx, operation, snapshotSeq, err, snapshotChunks, 0, inodeFilter)
+	}
+
 	syncBytes, syncPacks, err := v.uploadPacks(syncCtx, packIDsToUpload)
 	if err != nil {
-		return 0, v.finishRealSync(operation, snapshotSeq, err, snapshotChunks, 0, inodeFilter)
+		return 0, v.finishRealSync(syncCtx, operation, snapshotSeq, err, snapshotChunks, 0, inodeFilter)
 	}
 
 	v.mu.Lock()
 	commitSeq, recordsAppended, modifiedAttrs, err := v.appendSyncRecordsLocked(syncCtx, snapshotChunks, snapshotSizes, snapshotMtimes)
 	if err != nil {
 		v.mu.Unlock()
-		return 0, v.finishRealSync(operation, snapshotSeq, err, snapshotChunks, 0, inodeFilter)
+		return 0, v.finishRealSync(syncCtx, operation, snapshotSeq, err, snapshotChunks, 0, inodeFilter)
 	}
 
 	walDurability := v.effective.walDurability
@@ -1769,7 +1830,7 @@ func (v *Volume) executeSyncLocked(ctx context.Context, trigger pb.FsyncRequest_
 	v.stagingMu.Unlock()
 
 	if err := v.waitForCommit(syncCtx, waitFn, requirePermanent); err != nil {
-		return 0, v.finishRealSync(operation, snapshotSeq, err, snapshotChunks, 0, inodeFilter)
+		return 0, v.finishRealSync(syncCtx, operation, snapshotSeq, err, snapshotChunks, 0, inodeFilter)
 	}
 
 	for _, attr := range modifiedAttrs {
@@ -1791,7 +1852,7 @@ func (v *Volume) executeSyncLocked(ctx context.Context, trigger pb.FsyncRequest_
 		attribute.Int64(attributeSyncPacks, syncPacks),
 	)
 
-	return commitSeq, v.finishRealSync(operation, snapshotSeq, nil, snapshotChunks, commitSeq, inodeFilter)
+	return commitSeq, v.finishRealSync(syncCtx, operation, snapshotSeq, nil, snapshotChunks, commitSeq, inodeFilter)
 }
 
 type metadataStreamType struct {

@@ -2660,7 +2660,7 @@ func setupStagedVolume(t *testing.T, backend ObjectStorageBackend, opts ...Serve
 		t.Fatalf("CreateFile failed: %v", err)
 	}
 	inodeID := createResp.GetAttr().GetInode().GetIno()
-	if _, _, _, _, writeErr := volume.WriteFileWithEpoch(t.Context(), inodeID, 0, []byte("data"), pb.WriteMode_FSYNC); writeErr != nil {
+	if _, _, _, _, writeErr := volume.WriteFileWithEpoch(t.Context(), inodeID, 0, bytes.Repeat([]byte("data"), 2048), pb.WriteMode_FSYNC); writeErr != nil {
 		t.Fatalf("WriteFile failed: %v", writeErr)
 	}
 	return server, volume, inodeID
@@ -2961,7 +2961,7 @@ func TestStageAndSync_EmptySyncFinishPreservesConcurrentSync(t *testing.T) {
 	}
 
 	// 3. Stage data for real sync.
-	payload := []byte("concurrent-sync-data")
+	payload := bytes.Repeat([]byte("concurrent-sync-data"), 300)
 	writeResponse, err := server.WriteFile(ctx, &pb.WriteFileRequest{
 		VolumeId: volumeID, Inode: inodeID, Offset: 0, Data: payload, WriteMode: pb.WriteMode_LAZY,
 	})
@@ -3053,7 +3053,7 @@ func TestServer_Shutdown_ParkedUploadsTimeoutPreservesVolumes(t *testing.T) {
 			t.Fatalf("CreateFile %s failed: %v", volumeID, err)
 		}
 		inodeID := createResp.GetAttr().GetInode().GetIno()
-		if _, _, _, _, writeErr := volume.WriteFileWithEpoch(ctx, inodeID, 0, []byte("data"), pb.WriteMode_FSYNC); writeErr != nil {
+		if _, _, _, _, writeErr := volume.WriteFileWithEpoch(ctx, inodeID, 0, bytes.Repeat([]byte("data"), 2048), pb.WriteMode_FSYNC); writeErr != nil {
 			t.Fatalf("WriteFile %s failed: %v", volumeID, writeErr)
 		}
 		return volume, inodeID
@@ -3135,7 +3135,7 @@ func TestServer_Shutdown_FlushesStagedData(t *testing.T) {
 	}
 	inodeID := createResp.GetAttr().GetInode().GetIno()
 
-	data := []byte("staged data flushed by Server.Shutdown")
+	data := bytes.Repeat([]byte("staged data flushed by Server.Shutdown\n"), 200)
 	if _, _, _, _, writeErr := volume.WriteFileWithEpoch(ctx, inodeID, 0, data, pb.WriteMode_FSYNC); writeErr != nil {
 		t.Fatalf("WriteFile failed: %v", writeErr)
 	}

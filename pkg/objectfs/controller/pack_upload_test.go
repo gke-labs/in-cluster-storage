@@ -412,3 +412,22 @@ func TestSync_UploadsPackUnderVolumePrefix(t *testing.T) {
 		t.Fatalf("read back %d bytes, want %d matching bytes", len(got), len(payload))
 	}
 }
+
+func TestSync_SmallFileUploadsNoPack(t *testing.T) {
+	ctx := t.Context()
+	backend := newRecordingBackend(NewMemoryBackend())
+	server, volume := newStagedDropVolume(t, backend)
+	inodeID := createClosedFile(t, server, volume, "/file.bin")
+	payload := []byte("small inline file")
+	stageWrite(t, volume, inodeID, payload)
+	if err := volume.Fsync(ctx, inodeID); err != nil {
+		t.Fatalf("Fsync failed: %v", err)
+	}
+	if got := backend.getPackCount(); got != 0 {
+		t.Fatalf("uploaded packs = %d, want 0", got)
+	}
+	data, _, _, err := volume.ReadFile(ctx, inodeID, 0, int64(len(payload)))
+	if err != nil || !bytes.Equal(data, payload) {
+		t.Fatalf("ReadFile = (%q, %v), want %q", data, err, payload)
+	}
+}
