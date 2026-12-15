@@ -180,7 +180,7 @@ func TestStagedChunks_SyncSkipsInodeDeletedDuringUpload(t *testing.T) {
 	victimInodeID := createClosedFile(t, server, volume, "/victim.bin")
 	survivorInodeID := createClosedFile(t, server, volume, "/survivor.bin")
 	stageWrite(t, volume, victimInodeID, []byte("victim"))
-	survivorPayload := []byte("survivor")
+	survivorPayload := bytes.Repeat([]byte("s"), 8192)
 	stageWrite(t, volume, survivorInodeID, survivorPayload)
 
 	gateEntered := make(chan struct{}, 1)

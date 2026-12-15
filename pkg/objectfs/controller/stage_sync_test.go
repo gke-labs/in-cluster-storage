@@ -2071,8 +2071,8 @@ func TestStagedPackRetainedUntilAllReferencingInodesCommit(t *testing.T) {
 	}
 	inoB := createResponseB.GetAttr().GetInode().GetIno()
 
-	// Stage writes for Inode B (below inline threshold) and Inode A in the same open pack
-	dataB := []byte("hello from inode B inline data")
+	// Stage writes for Inode B and Inode A in the same open pack (> maxInlineLen so both go to a pack)
+	dataB := bytes.Repeat([]byte("B"), 8192)
 	if _, _, _, _, err := volume.WriteFileWithEpoch(ctx, inoB, 0, dataB, pb.WriteMode_LAZY); err != nil {
 		t.Fatalf("WriteFile B failed: %v", err)
 	}
@@ -2119,7 +2119,6 @@ func TestStagedPackRetainedUntilAllReferencingInodesCommit(t *testing.T) {
 		t.Fatalf("partial overwrite on Inode B failed: %v", err)
 	}
 
-	// Run a sync for B with B below the inline threshold: tests readStagedChunkBytesLocked in inline path of executeSyncLocked
 	responseB, err := server.Fsync(ctx, &pb.FsyncRequest{
 		VolumeId: volumeID,
 		Inode:    inoB,
@@ -2139,7 +2138,8 @@ func TestStagedPackRetainedUntilAllReferencingInodesCommit(t *testing.T) {
 	if err != nil || readResponse.GetError() != 0 {
 		t.Fatalf("ReadFile B failed: %v", err)
 	}
-	expectedB := append([]byte("hello "), append(partialData, []byte("ode B inline data")...)...)
+	expectedB := append([]byte(nil), dataB...)
+	copy(expectedB[6:], partialData)
 	if !bytes.Equal(readResponse.GetData(), expectedB) {
 		t.Fatalf("read data mismatch on Inode B: got %q, want %q", string(readResponse.GetData()), string(expectedB))
 	}
@@ -2660,7 +2660,7 @@ func setupStagedVolume(t *testing.T, backend ObjectStorageBackend, opts ...Serve
 		t.Fatalf("CreateFile failed: %v", err)
 	}
 	inodeID := createResp.GetAttr().GetInode().GetIno()
-	if _, _, _, _, writeErr := volume.WriteFileWithEpoch(t.Context(), inodeID, 0, []byte("data"), pb.WriteMode_FSYNC); writeErr != nil {
+	if _, _, _, _, writeErr := volume.WriteFileWithEpoch(t.Context(), inodeID, 0, bytes.Repeat([]byte("data"), 2048), pb.WriteMode_FSYNC); writeErr != nil {
 		t.Fatalf("WriteFile failed: %v", writeErr)
 	}
 	return server, volume, inodeID
@@ -2961,7 +2961,7 @@ func TestStageAndSync_EmptySyncFinishPreservesConcurrentSync(t *testing.T) {
 	}
 
 	// 3. Stage data for real sync.
-	payload := []byte("concurrent-sync-data")
+	payload := bytes.Repeat([]byte("c"), 8192)
 	writeResponse, err := server.WriteFile(ctx, &pb.WriteFileRequest{
 		VolumeId: volumeID, Inode: inodeID, Offset: 0, Data: payload, WriteMode: pb.WriteMode_LAZY,
 	})
@@ -3053,7 +3053,7 @@ func TestServer_Shutdown_ParkedUploadsTimeoutPreservesVolumes(t *testing.T) {
 			t.Fatalf("CreateFile %s failed: %v", volumeID, err)
 		}
 		inodeID := createResp.GetAttr().GetInode().GetIno()
-		if _, _, _, _, writeErr := volume.WriteFileWithEpoch(ctx, inodeID, 0, []byte("data"), pb.WriteMode_FSYNC); writeErr != nil {
+		if _, _, _, _, writeErr := volume.WriteFileWithEpoch(ctx, inodeID, 0, bytes.Repeat([]byte("d"), 8192), pb.WriteMode_FSYNC); writeErr != nil {
 			t.Fatalf("WriteFile %s failed: %v", volumeID, writeErr)
 		}
 		return volume, inodeID
@@ -3135,7 +3135,7 @@ func TestServer_Shutdown_FlushesStagedData(t *testing.T) {
 	}
 	inodeID := createResp.GetAttr().GetInode().GetIno()
 
-	data := []byte("staged data flushed by Server.Shutdown")
+	data := bytes.Repeat([]byte("s"), 8192)
 	if _, _, _, _, writeErr := volume.WriteFileWithEpoch(ctx, inodeID, 0, data, pb.WriteMode_FSYNC); writeErr != nil {
 		t.Fatalf("WriteFile failed: %v", writeErr)
 	}
@@ -3215,4 +3215,154 @@ func TestStageAndSync_SingleInFlightSyncRuleFailsLoudly(t *testing.T) {
 	// Clean up mock operation so volume can close cleanly.
 	volume.currentSync = nil
 	volume.stagingMu.Unlock()
+}
+
+func TestStageAndSync_TruncateDuringInFlightSync(t *testing.T) {
+	ctx := t.Context()
+	backend := newRecordingBackend(NewMemoryBackend())
+	server := NewTestServer(t, backend)
+	const volumeID = "test-truncate-during-sync"
+
+	createResponse, err := testCreateFile(ctx, server, volumeID, "/file.bin", 0644, nil, 0, 0)
+	if err != nil || createResponse.GetError() != 0 {
+		t.Fatalf("CreateFile failed: err=%v code=%d", err, createResponse.GetError())
+	}
+	inode := createResponse.GetAttr().GetInode().GetIno()
+	volume, err := server.getOrCreateVolume(ctx, volumeID)
+	if err != nil {
+		t.Fatalf("getOrCreateVolume failed: %v", err)
+	}
+	initialData := bytes.Repeat([]byte("A"), 200_000)
+	if _, _, _, err := volume.WriteFile(ctx, inode, 0, initialData, pb.WriteMode_LAZY); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+
+	gateEntered, gateRelease := make(chan struct{}, 1), make(chan struct{})
+	backend.setGate(gateEntered, gateRelease)
+	fsyncDone := make(chan error, 1)
+	go func() { fsyncDone <- volume.Fsync(ctx, inode) }()
+	select {
+	case <-gateEntered:
+	case err := <-fsyncDone:
+		t.Fatalf("Fsync finished before reaching upload gate: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Fsync upload gate")
+	}
+
+	_, truncateErr := volume.TruncateFile(ctx, inode, 100_000)
+	backend.setGate(nil, nil)
+	close(gateRelease)
+	if truncateErr != nil {
+		t.Fatalf("TruncateFile failed: %v", truncateErr)
+	}
+	if err := <-fsyncDone; err != nil {
+		t.Fatalf("Fsync failed: %v", err)
+	}
+
+	data, _, _, err := volume.ReadFile(ctx, inode, 0, 200_000)
+	if err != nil {
+		t.Fatalf("ReadFile failed: %v", err)
+	}
+	if !bytes.Equal(data, initialData[:100_000]) {
+		t.Fatalf("ReadFile returned %d bytes, want 100000 bytes matching initial write", len(data))
+	}
+}
+
+func TestSync_SmallFilesUploadNoPack(t *testing.T) {
+	ctx := t.Context()
+	backend := newRecordingBackend(NewMemoryBackend())
+	server, volume := newStagedDropVolume(t, backend)
+
+	smallPayloads := map[string][]byte{
+		"/a.txt": []byte("alpha"),
+		"/b.txt": bytes.Repeat([]byte("b"), 4096),
+	}
+	inodes := make(map[string]uint64, len(smallPayloads))
+	for path, payload := range smallPayloads {
+		inodeID := createClosedFile(t, server, volume, path)
+		inodes[path] = inodeID
+		stageWrite(t, volume, inodeID, payload)
+	}
+	if err := volume.Fsync(ctx, 1); err != nil {
+		t.Fatalf("Fsync small files failed: %v", err)
+	}
+	if packs := backend.getPackCount(); packs != 0 {
+		t.Fatalf("uploaded packs after small-file sync = %d, want 0", packs)
+	}
+	for path, want := range smallPayloads {
+		got, _, _, err := volume.ReadFile(ctx, inodes[path], 0, int64(len(want)))
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("ReadFile(%s) = (%d bytes, %v), want %d bytes matching payload", path, len(got), err, len(want))
+		}
+	}
+
+	largePayload := bytes.Repeat([]byte("L"), 8192)
+	largeInode := createClosedFile(t, server, volume, "/large.bin")
+	stageWrite(t, volume, inodes["/a.txt"], []byte("alpha-2"))
+	stageWrite(t, volume, largeInode, largePayload)
+	if err := volume.Fsync(ctx, 1); err != nil {
+		t.Fatalf("Fsync mixed files failed: %v", err)
+	}
+	if packs := backend.getPackCount(); packs != 1 {
+		t.Fatalf("uploaded packs after mixed sync = %d, want 1", packs)
+	}
+	if got, _, _, err := volume.ReadFile(ctx, inodes["/a.txt"], 0, 7); err != nil || !bytes.Equal(got, []byte("alpha-2")) {
+		t.Fatalf("ReadFile(/a.txt) = (%q, %v), want %q", got, err, "alpha-2")
+	}
+	if got, _, _, err := volume.ReadFile(ctx, largeInode, 0, int64(len(largePayload))); err != nil || !bytes.Equal(got, largePayload) {
+		t.Fatalf("ReadFile(/large.bin) mismatch: err=%v len=%d", err, len(got))
+	}
+}
+
+func TestSync_SmallFileGrownDuringInFlightSyncNotLost(t *testing.T) {
+	ctx := t.Context()
+	backend := newRecordingBackend(NewMemoryBackend())
+	server, volume := newStagedDropVolume(t, backend)
+
+	fileInode := createClosedFile(t, server, volume, "/f")
+	otherInode := createClosedFile(t, server, volume, "/other")
+	head := bytes.Repeat([]byte("h"), 100)
+	tail := bytes.Repeat([]byte("a"), 4096)
+	const tailOffset = int64(177148)
+
+	stageWrite(t, volume, fileInode, head)
+	stageWrite(t, volume, otherInode, bytes.Repeat([]byte("o"), 64*1024))
+
+	gateEntered := make(chan struct{}, 1)
+	gateRelease := make(chan struct{})
+	backend.setGate(gateEntered, gateRelease)
+	unblock := sync.OnceFunc(func() { close(gateRelease) })
+	defer unblock()
+
+	syncDone := make(chan error, 1)
+	go func() { syncDone <- volume.Fsync(ctx, 1) }()
+	select {
+	case <-gateEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for pack upload gate")
+	}
+
+	if _, _, _, err := volume.WriteFile(ctx, fileInode, tailOffset, tail, pb.WriteMode_FSYNC); err != nil {
+		t.Fatalf("WriteFile extending small file failed: %v", err)
+	}
+	unblock()
+
+	if err := waitSyncDone(t, syncDone); err != nil {
+		t.Fatalf("first Fsync failed: %v", err)
+	}
+	if err := volume.Fsync(ctx, 1); err != nil {
+		t.Fatalf("second Fsync failed: %v", err)
+	}
+
+	wantSize := tailOffset + int64(len(tail))
+	got, total, _, err := volume.ReadFile(ctx, fileInode, 0, wantSize)
+	if err != nil || total != wantSize || int64(len(got)) != wantSize {
+		t.Fatalf("ReadFile = (len=%d, total=%d, err=%v), want %d", len(got), total, err, wantSize)
+	}
+	if !bytes.Equal(got[:len(head)], head) {
+		t.Fatalf("head bytes corrupted")
+	}
+	if !bytes.Equal(got[tailOffset:], tail) {
+		t.Fatalf("tail bytes lost: got first 16 bytes %x, want 'a'", got[tailOffset:tailOffset+16])
+	}
 }

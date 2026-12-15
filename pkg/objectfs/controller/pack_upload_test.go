@@ -494,7 +494,7 @@ func TestFileChunk_RecordsPackTime(t *testing.T) {
 	if response, err = testCreateFile(ctx, server, volumeID, "/create-packed.bin", 0644, bytes.Repeat([]byte("P"), 6*1024), 0, 0); err != nil || response.GetError() != 0 {
 		t.Fatalf("CreateFile /create-packed.bin failed: err=%v code=%v", err, response.GetError())
 	}
-	if got, want := readPackTime(response.GetAttr().GetInode().GetIno()), latestPackKeyTime(3); got != want || got == 0 {
+	if got, want := readPackTime(response.GetAttr().GetInode().GetIno()), latestPackKeyTime(2); got != want || got == 0 {
 		t.Fatalf("CreateFile packed chunk PackTimeUnixNano = %d, want %d", got, want)
 	}
 }
