@@ -122,10 +122,12 @@ type syncWaiter struct {
 
 // syncOperation describes the currently running in-flight sync operation.
 type syncOperation struct {
-	trigger       pb.FsyncRequest_SyncTrigger
-	commitSeq     uint64
-	startTime     time.Time
-	syncingInodes map[uint64]struct{}
+	trigger        pb.FsyncRequest_SyncTrigger
+	commitSeq      uint64
+	startTime      time.Time
+	syncingInodes  map[uint64]struct{}
+	snapshotChunks map[uint64]map[int]stagedChunkReference
+	snapshotSizes  map[uint64]int64
 }
 
 // stagedChunkReference references a chunk payload stored in an incremental v2 packfile.
@@ -1411,18 +1413,6 @@ func (v *Volume) appendSyncRecordsLocked(
 	appendCtx, span := scoped.StartSpan(ctx, spanVolumeSyncAppend)
 	defer span.End()
 
-	chunkShas := make(map[uint64]map[int]string, len(snapshotChunks))
-	for ino, chunks := range snapshotChunks {
-		chunkShas[ino] = make(map[int]string, len(chunks))
-		sSize := snapshotSizes[ino]
-		if sSize <= v.maxInlineLen && len(chunks) <= 1 {
-			continue
-		}
-		for index, reference := range chunks {
-			chunkShas[ino][index] = reference.Entry.SHA256Hex()
-		}
-	}
-
 	tx := v.beginTxLocked("syncVolume")
 	var modifiedAttrs []*pb.EntryAttr
 
@@ -1474,6 +1464,12 @@ func (v *Volume) appendSyncRecordsLocked(
 				if err != nil {
 					return 0, 0, nil, fmt.Errorf("failed reading inline staged chunk: %w", err)
 				}
+				if int64(len(inlineData)) > int64(reference0.Length) {
+					inlineData = inlineData[:reference0.Length]
+				}
+				if int64(len(inlineData)) > newSize {
+					inlineData = inlineData[:newSize]
+				}
 			}
 			node.InlineData = inlineData
 			node.Chunks = nil
@@ -1491,7 +1487,11 @@ func (v *Volume) appendSyncRecordsLocked(
 				row.Mtime = timestamppb.New(mtime)
 				row.Ctime = timestamppb.New(mtime)
 				row.Size = newSize
-				row.ContentSha256 = fmt.Sprintf("%x", sha256.Sum256(inlineData))
+				if int64(len(inlineData)) == newSize {
+					row.ContentSha256 = fmt.Sprintf("%x", sha256.Sum256(inlineData))
+				} else {
+					row.ContentSha256 = ""
+				}
 				row.Sha256 = ""
 				row.ManifestSha256 = ""
 			})
@@ -1501,8 +1501,22 @@ func (v *Volume) appendSyncRecordsLocked(
 				node.Chunks = make(map[uint32]CachedChunk)
 			}
 			for idx, reference := range chunks {
-				sha := chunkShas[ino][idx]
+				sha := reference.Entry.SHA256Hex()
 				packTimeUnixNano := packTimes[reference.PackID]
+				if reference.Length < reference.Entry.FinalLength {
+					chunkData, err := v.readStagedChunkBytes(appendCtx, reference)
+					if err != nil {
+						return 0, 0, nil, fmt.Errorf("failed reading truncated staged chunk: %w", err)
+					}
+					chunkData = chunkData[:reference.Length]
+					sha = fmt.Sprintf("%x", sha256.Sum256(chunkData))
+					packTimeUnixNano, err = v.putBlobs(appendCtx, map[string]blob.ByteStream{
+						sha: blob.NewByteStreamFromBytes(chunkData),
+					})
+					if err != nil {
+						return 0, 0, nil, fmt.Errorf("failed to upload truncated chunk: %w", err)
+					}
+				}
 				node.Chunks[uint32(idx)] = CachedChunk{Sha256: sha, PackTimeUnixNano: packTimeUnixNano}
 				if _, err := tx.Insert(appendCtx, &pb.FileChunk{
 					Ino:              proto.Uint64(ino),
@@ -1744,9 +1758,11 @@ func (v *Volume) executeSyncLocked(ctx context.Context, trigger pb.FsyncRequest_
 		syncingInodes[ino] = struct{}{}
 	}
 	operation := &syncOperation{
-		trigger:       trigger,
-		startTime:     syncStartTime,
-		syncingInodes: syncingInodes,
+		trigger:        trigger,
+		startTime:      syncStartTime,
+		syncingInodes:  syncingInodes,
+		snapshotChunks: snapshotChunks,
+		snapshotSizes:  snapshotSizes,
 	}
 	v.currentSync = operation
 
@@ -1783,6 +1799,8 @@ func (v *Volume) executeSyncLocked(ctx context.Context, trigger pb.FsyncRequest_
 
 	v.stagingMu.Lock()
 	operation.commitSeq = commitSeq
+	operation.snapshotChunks = nil
+	operation.snapshotSizes = nil
 	v.stagingMu.Unlock()
 
 	if err := v.waitForCommit(syncCtx, waitFn, requirePermanent); err != nil {
@@ -5439,6 +5457,27 @@ func (v *Volume) truncateStagedChunks(ctx context.Context, inodeID uint64, chunk
 		if _, ok := v.stagedChunks[inodeID]; ok {
 			v.stagedSizes[inodeID] = size
 			v.stagedMtimes[inodeID] = now
+		}
+	}
+	if v.currentSync != nil {
+		if chunks, ok := v.currentSync.snapshotChunks[inodeID]; ok {
+			for index, reference := range chunks {
+				if int64(index)*chunkSize >= size {
+					delete(chunks, index)
+				} else if int64(index+1)*chunkSize > size {
+					keep := size - int64(index)*chunkSize
+					if int64(reference.Length) > keep {
+						reference.Length = uint32(keep)
+						chunks[index] = reference
+					}
+				}
+			}
+			if len(chunks) == 0 {
+				delete(v.currentSync.snapshotChunks, inodeID)
+				delete(v.currentSync.snapshotSizes, inodeID)
+			} else {
+				v.currentSync.snapshotSizes[inodeID] = size
+			}
 		}
 	}
 	return nil

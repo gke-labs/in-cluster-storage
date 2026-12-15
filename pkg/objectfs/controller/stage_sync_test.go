@@ -3216,3 +3216,54 @@ func TestStageAndSync_SingleInFlightSyncRuleFailsLoudly(t *testing.T) {
 	volume.currentSync = nil
 	volume.stagingMu.Unlock()
 }
+
+func TestStageAndSync_TruncateDuringInFlightSync(t *testing.T) {
+	ctx := t.Context()
+	backend := newRecordingBackend(NewMemoryBackend())
+	server := NewTestServer(t, backend)
+	const volumeID = "test-truncate-during-sync"
+
+	createResponse, err := testCreateFile(ctx, server, volumeID, "/file.bin", 0644, nil, 0, 0)
+	if err != nil || createResponse.GetError() != 0 {
+		t.Fatalf("CreateFile failed: err=%v code=%d", err, createResponse.GetError())
+	}
+	inode := createResponse.GetAttr().GetInode().GetIno()
+	volume, err := server.getOrCreateVolume(ctx, volumeID)
+	if err != nil {
+		t.Fatalf("getOrCreateVolume failed: %v", err)
+	}
+	initialData := bytes.Repeat([]byte("A"), 200_000)
+	if _, _, _, err := volume.WriteFile(ctx, inode, 0, initialData, pb.WriteMode_LAZY); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+
+	gateEntered, gateRelease := make(chan struct{}, 1), make(chan struct{})
+	backend.setGate(gateEntered, gateRelease)
+	fsyncDone := make(chan error, 1)
+	go func() { fsyncDone <- volume.Fsync(ctx, inode) }()
+	select {
+	case <-gateEntered:
+	case err := <-fsyncDone:
+		t.Fatalf("Fsync finished before reaching upload gate: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Fsync upload gate")
+	}
+
+	_, truncateErr := volume.TruncateFile(ctx, inode, 100_000)
+	backend.setGate(nil, nil)
+	close(gateRelease)
+	if truncateErr != nil {
+		t.Fatalf("TruncateFile failed: %v", truncateErr)
+	}
+	if err := <-fsyncDone; err != nil {
+		t.Fatalf("Fsync failed: %v", err)
+	}
+
+	data, _, _, err := volume.ReadFile(ctx, inode, 0, 200_000)
+	if err != nil {
+		t.Fatalf("ReadFile failed: %v", err)
+	}
+	if !bytes.Equal(data, initialData[:100_000]) {
+		t.Fatalf("ReadFile returned %d bytes, want 100000 bytes matching initial write", len(data))
+	}
+}
