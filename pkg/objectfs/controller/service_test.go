@@ -2438,6 +2438,96 @@ func TestListVolumesCatalogFactsAndUnreadableIsolation(t *testing.T) {
 	}
 }
 
+type pagedListBackend struct {
+	ObjectStorageBackend
+	pageSize int
+	pages    atomic.Int64
+}
+
+func (b *pagedListBackend) ListObjects(ctx context.Context, volumeID, prefix string) iter.Seq2[blob.ObjectEntry, error] {
+	return func(yield func(blob.ObjectEntry, error) bool) {
+		count := 0
+		for entry, err := range b.ObjectStorageBackend.ListObjects(ctx, volumeID, prefix) {
+			if err != nil {
+				yield(blob.ObjectEntry{}, err)
+				return
+			}
+			if count%b.pageSize == 0 {
+				b.pages.Add(1)
+			}
+			count++
+			if !yield(entry, nil) {
+				return
+			}
+		}
+	}
+}
+
+func TestListVolumesStopsAtPageLimit(t *testing.T) {
+	ctx := t.Context()
+	backend := &pagedListBackend{ObjectStorageBackend: NewMemoryBackend(), pageSize: 5}
+	server := NewTestServer(t, backend)
+
+	putObject := func(key, body string) {
+		t.Helper()
+		if _, err := backend.PutObject(ctx, "", key, blob.NewByteStreamFromBytes([]byte(body))); err != nil {
+			t.Fatalf("PutObject(%s) failed: %v", key, err)
+		}
+	}
+	wantVolumes := make([]string, 0, 31)
+	for i := range 30 {
+		volumeID := fmt.Sprintf("vol-%02d", i)
+		putObject(fmt.Sprintf("volumes/%s/stream.id", volumeID), "stream")
+		putObject(volumeInfoObjectKey(volumeID), `{}`)
+		wantVolumes = append(wantVolumes, volumeID)
+	}
+	putObject(volumeInfoObjectKey("vol-deleted"), `{"deletedAt":"2026-12-14T00:00:00Z"}`)
+	putObject("volumes/vol/stream.id", "stream")
+	putObject(volumeInfoObjectKey("vol"), `{}`)
+	wantVolumes = append(wantVolumes, "vol")
+
+	fullResponse, err := server.ListVolumes(ctx, &pb.ListVolumesRequest{})
+	if err != nil {
+		t.Fatalf("full ListVolumes failed: %v", err)
+	}
+	fullPages := backend.pages.Load()
+	if len(fullResponse.GetVolumes()) != len(wantVolumes) || !fullResponse.GetEndOfData() {
+		t.Fatalf("full ListVolumes returned %d volumes (endOfData=%v), want %d (endOfData=true)",
+			len(fullResponse.GetVolumes()), fullResponse.GetEndOfData(), len(wantVolumes))
+	}
+
+	backend.pages.Store(0)
+	firstPage, err := server.ListVolumes(ctx, &pb.ListVolumesRequest{Limit: 3})
+	if err != nil {
+		t.Fatalf("first page ListVolumes failed: %v", err)
+	}
+	if len(firstPage.GetVolumes()) != 3 || firstPage.GetEndOfData() {
+		t.Fatalf("first page = %d volumes (endOfData=%v), want 3 (endOfData=false)",
+			len(firstPage.GetVolumes()), firstPage.GetEndOfData())
+	}
+	if gotPages := backend.pages.Load(); gotPages >= fullPages {
+		t.Fatalf("first page fetched %d listing pages, want fewer than full listing (%d)", gotPages, fullPages)
+	}
+
+	var paged []string
+	for fromVolumeID := ""; ; {
+		page, err := server.ListVolumes(ctx, &pb.ListVolumesRequest{FromVolumeId: fromVolumeID, Limit: 4})
+		if err != nil {
+			t.Fatalf("paged ListVolumes(from=%q) failed: %v", fromVolumeID, err)
+		}
+		for _, info := range page.GetVolumes() {
+			paged = append(paged, info.GetVolumeId())
+			fromVolumeID = info.GetVolumeId()
+		}
+		if page.GetEndOfData() {
+			break
+		}
+	}
+	if !slices.Equal(paged, wantVolumes) {
+		t.Fatalf("paged volumes = %v, want %v", paged, wantVolumes)
+	}
+}
+
 func TestSnapshotsServicePagination(t *testing.T) {
 	ctx := t.Context()
 	backend := NewMemoryBackend()

@@ -25,6 +25,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -1821,6 +1822,12 @@ func parseSnapshotTime(name string) time.Time {
 	return time.Time{}
 }
 
+// compareVolumeIDs orders volume IDs by their "volumes/<id>/" prefix key order
+// so streaming ListObjects and in-memory volumes share one total order.
+func compareVolumeIDs(first, second string) int {
+	return strings.Compare(first+"/", second+"/")
+}
+
 func (s *Server) ListVolumes(ctx context.Context, req *pb.ListVolumesRequest) (response *pb.ListVolumesResponse, err error) {
 	ctx, span := scoped.StartSpan(ctx, spanListVolumes)
 	var objectsListed, objectsRead, objectsFromCache int64
@@ -1833,42 +1840,6 @@ func (s *Server) ListVolumes(ctx context.Context, req *pb.ListVolumesRequest) (r
 		scoped.EndSpan(span, &err)
 	}()
 
-	volMap := make(map[string]struct{})
-	catalogChangeTags := make(map[string]string)
-
-	s.mu.RLock()
-	for id := range s.volumes {
-		volMap[id] = struct{}{}
-	}
-	s.mu.RUnlock()
-
-	if s.backend != nil {
-		for object, err := range s.backend.ListObjects(ctx, "", "volumes/") {
-			if err != nil {
-				if rpcError := checkRPCErr(err); rpcError != nil {
-					return nil, rpcError
-				}
-				return nil, status.Errorf(codes.Internal, "failed to list volumes from backend: %v", err)
-			}
-			objectsListed++
-			trimmed := strings.TrimPrefix(object.Key, "volumes/")
-			volumeID, _, _ := strings.Cut(trimmed, "/")
-			if volumeID != "" {
-				volMap[volumeID] = struct{}{}
-				if object.Key == volumeInfoObjectKey(volumeID) {
-					catalogChangeTags[volumeID] = object.ChangeTag
-				}
-			}
-		}
-		s.pruneCatalogCache(catalogChangeTags)
-	}
-
-	var allVols []string
-	for id := range volMap {
-		allVols = append(allVols, id)
-	}
-	sort.Strings(allVols)
-
 	fromVolumeID := ""
 	limit := 0
 	if req != nil {
@@ -1876,14 +1847,24 @@ func (s *Server) ListVolumes(ctx context.Context, req *pb.ListVolumesRequest) (r
 		limit = int(req.GetLimit())
 	}
 
-	var volumeInfos []*pb.VolumeInfo
-	endOfData := true
-	for _, volumeID := range allVols {
-		if fromVolumeID != "" && volumeID <= fromVolumeID {
+	var memoryVolumes []string
+	s.mu.RLock()
+	for id := range s.volumes {
+		if fromVolumeID != "" && compareVolumeIDs(id, fromVolumeID) <= 0 {
 			continue
 		}
+		memoryVolumes = append(memoryVolumes, id)
+	}
+	s.mu.RUnlock()
+	slices.SortFunc(memoryVolumes, compareVolumeIDs)
+
+	var volumeInfos []*pb.VolumeInfo
+	endOfData := true
+	memoryIndex := 0
+
+	emitVolume := func(volumeID string, hasCatalog bool, changeTag string) error {
 		info := &pb.VolumeInfo{VolumeId: volumeID}
-		if changeTag, ok := catalogChangeTags[volumeID]; ok {
+		if hasCatalog {
 			catalogInfo, fromCache, readError := s.readVolumeInfo(ctx, volumeID, changeTag)
 			var decodeError *volumeInfoDecodeError
 			switch {
@@ -1892,9 +1873,9 @@ func (s *Server) ListVolumes(ctx context.Context, req *pb.ListVolumesRequest) (r
 				info.Degraded = &pb.Degraded{Code: pb.Degraded_CATALOG_UNREADABLE, Message: decodeError.err.Error()}
 			case readError != nil:
 				if rpcError := checkRPCErr(readError); rpcError != nil {
-					return nil, rpcError
+					return rpcError
 				}
-				return nil, status.Errorf(codes.Internal, "failed to check volume catalogue info for %s: %v", volumeID, readError)
+				return status.Errorf(codes.Internal, "failed to check volume catalogue info for %s: %v", volumeID, readError)
 			default:
 				if fromCache {
 					objectsFromCache++
@@ -1902,7 +1883,7 @@ func (s *Server) ListVolumes(ctx context.Context, req *pb.ListVolumesRequest) (r
 					objectsRead++
 				}
 				if catalogInfo.GetDeletedAt() != nil {
-					continue
+					return nil
 				}
 				if validationError := validateVolumeInfo(catalogInfo); validationError != nil {
 					info.Degraded = &pb.Degraded{Code: pb.Degraded_CATALOG_UNREADABLE, Message: validationError.Error()}
@@ -1915,9 +1896,83 @@ func (s *Server) ListVolumes(ctx context.Context, req *pb.ListVolumesRequest) (r
 		}
 		if limit > 0 && len(volumeInfos) == limit {
 			endOfData = false
-			break
+			return nil
 		}
 		volumeInfos = append(volumeInfos, info)
+		return nil
+	}
+
+	drainMemoryBefore := func(limitVolumeID string) error {
+		for endOfData && memoryIndex < len(memoryVolumes) && (limitVolumeID == "" || compareVolumeIDs(memoryVolumes[memoryIndex], limitVolumeID) < 0) {
+			if emitError := emitVolume(memoryVolumes[memoryIndex], false, ""); emitError != nil {
+				return emitError
+			}
+			memoryIndex++
+		}
+		return nil
+	}
+
+	emitBackendVolume := func(volumeID string, hasCatalog bool, changeTag string) error {
+		if fromVolumeID != "" && compareVolumeIDs(volumeID, fromVolumeID) <= 0 {
+			return nil
+		}
+		if memoryIndex < len(memoryVolumes) && memoryVolumes[memoryIndex] == volumeID {
+			memoryIndex++
+		}
+		return emitVolume(volumeID, hasCatalog, changeTag)
+	}
+
+	if s.backend != nil {
+		catalogChangeTags := make(map[string]string)
+		var currentVolumeID, currentChangeTag, scannedBefore string
+		var currentHasCatalog bool
+
+		for object, listError := range s.backend.ListObjects(ctx, "", "volumes/") {
+			if listError != nil {
+				if rpcError := checkRPCErr(listError); rpcError != nil {
+					return nil, rpcError
+				}
+				return nil, status.Errorf(codes.Internal, "failed to list volumes from backend: %v", listError)
+			}
+			objectsListed++
+			trimmed := strings.TrimPrefix(object.Key, "volumes/")
+			volumeID, _, hasSlash := strings.Cut(trimmed, "/")
+			if !hasSlash || volumeID == "" {
+				continue
+			}
+
+			if volumeID != currentVolumeID {
+				if currentVolumeID != "" {
+					if emitError := emitBackendVolume(currentVolumeID, currentHasCatalog, currentChangeTag); emitError != nil {
+						return nil, emitError
+					}
+				}
+				if emitError := drainMemoryBefore(volumeID); emitError != nil {
+					return nil, emitError
+				}
+				if !endOfData {
+					scannedBefore = volumeID
+					break
+				}
+				currentVolumeID, currentHasCatalog, currentChangeTag = volumeID, false, ""
+			}
+
+			if object.Key == volumeInfoObjectKey(volumeID) {
+				catalogChangeTags[volumeID] = object.ChangeTag
+				currentHasCatalog, currentChangeTag = true, object.ChangeTag
+			}
+		}
+
+		if scannedBefore == "" && currentVolumeID != "" {
+			if emitError := emitBackendVolume(currentVolumeID, currentHasCatalog, currentChangeTag); emitError != nil {
+				return nil, emitError
+			}
+		}
+		s.pruneCatalogCache(catalogChangeTags, scannedBefore)
+	}
+
+	if emitError := drainMemoryBefore(""); emitError != nil {
+		return nil, emitError
 	}
 
 	s.mu.RLock()
@@ -2156,10 +2211,13 @@ func (s *Server) putCachedVolumeInfo(volumeID, changeTag string, info *pb.Volume
 	}
 }
 
-func (s *Server) pruneCatalogCache(listed map[string]string) {
+func (s *Server) pruneCatalogCache(listed map[string]string, scannedBefore string) {
 	s.catalogCacheMu.Lock()
 	defer s.catalogCacheMu.Unlock()
 	for volumeID := range s.catalogCache {
+		if scannedBefore != "" && compareVolumeIDs(volumeID, scannedBefore) >= 0 {
+			continue
+		}
 		if changeTag, ok := listed[volumeID]; !ok || changeTag == "" {
 			delete(s.catalogCache, volumeID)
 		}
