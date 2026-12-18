@@ -2200,6 +2200,17 @@ func (v *Volume) Degraded() *walclient.DegradedError {
 	return stream.Degraded()
 }
 
+// Fenced returns the FencedError if the underlying WAL stream was terminally fenced by a newer writer epoch, or nil otherwise.
+func (v *Volume) Fenced() *walclient.FencedError {
+	v.mu.RLock()
+	stream := v.stream
+	v.mu.RUnlock()
+	if stream == nil {
+		return nil
+	}
+	return stream.Fenced()
+}
+
 // ResetStream updates the volume's underlying WAL stream after repair or reconfiguration.
 func (v *Volume) ResetStream(stream walclient.Stream) error {
 	v.mu.Lock()

@@ -3335,6 +3335,10 @@ func (s *fakeBlockingStream) Degraded() *walclient.DegradedError {
 	return nil
 }
 
+func (s *fakeBlockingStream) Fenced() *walclient.FencedError {
+	return nil
+}
+
 func (s *fakeBlockingStream) Close() error {
 	return nil
 }

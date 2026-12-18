@@ -1605,6 +1605,8 @@ type fakeCloseStream struct {
 	walclient.Stream
 }
 
+func (f *fakeCloseStream) Fenced() *walclient.FencedError { return nil }
+
 func (f *fakeCloseStream) Close() error { return nil }
 
 func TestOpenBarrier_DegradedReturnsEIOImmediately(t *testing.T) {
@@ -2332,6 +2334,10 @@ func (s *durabilityCountingStream) Tail(_ context.Context, _ uint64) (iter.Seq2[
 }
 
 func (s *durabilityCountingStream) Degraded() *walclient.DegradedError {
+	return nil
+}
+
+func (s *durabilityCountingStream) Fenced() *walclient.FencedError {
 	return nil
 }
 

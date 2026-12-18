@@ -811,6 +811,27 @@ func (s *Server) openVolumeLocked(ctx context.Context, volumeID string) (volume 
 	return volume, nil
 }
 
+func (s *Server) dropFencedVolumeLocked(ctx context.Context, volumeID string, volume *Volume, fencedError *walclient.FencedError) error {
+	log := scoped.Log(ctx)
+	log.Info("dropping fenced volume for reload",
+		"volume", volumeID,
+		"writerEpoch", fencedError.WriterEpoch,
+		"acceptedEpoch", fencedError.AcceptedEpoch,
+	)
+	if err := volume.Close(); err != nil {
+		log.Error(err, "failed to close fenced volume", "volume", volumeID)
+	}
+	if s.wal.dir != "" {
+		movedPath, err := walclient.MoveSegmentsAside(s.wal.dir, volume.StreamID())
+		if err != nil {
+			return fmt.Errorf("failed to move fenced WAL segments aside for volume %s: %w", volumeID, err)
+		}
+		log.Info("moved fenced volume WAL segments aside", "volume", volumeID, "path", movedPath)
+	}
+	delete(s.volumes, volumeID)
+	return nil
+}
+
 func (s *Server) getOrCreateVolume(ctx context.Context, volumeID string) (*Volume, error) {
 	if !isValidVolumeID(volumeID) {
 		return nil, status.Errorf(codes.InvalidArgument, "invalid volume ID %q (must match [A-Za-z0-9._-] and not be '.' or '..')", volumeID)
@@ -820,6 +841,14 @@ func (s *Server) getOrCreateVolume(ctx context.Context, volumeID string) (*Volum
 	defer s.mu.Unlock()
 
 	volume, ok := s.volumes[volumeID]
+	if ok {
+		if fencedError := volume.Fenced(); fencedError != nil {
+			if err := s.dropFencedVolumeLocked(ctx, volumeID, volume, fencedError); err != nil {
+				return nil, err
+			}
+			ok = false
+		}
+	}
 	if !ok {
 		var err error
 		volume, err = s.openVolumeLocked(ctx, volumeID)
@@ -2038,7 +2067,10 @@ func (s *Server) findVolume(ctx context.Context, volumeID string) (*Volume, erro
 	volume, exists := s.volumes[volumeID]
 	s.mu.RUnlock()
 	if exists {
-		return volume, nil
+		if volume.Fenced() == nil {
+			return volume, nil
+		}
+		return s.getOrCreateVolume(ctx, volumeID)
 	}
 	found := false
 	for _, err := range s.backend.ListObjects(ctx, "", fmt.Sprintf("volumes/%s/", volumeID)) {
