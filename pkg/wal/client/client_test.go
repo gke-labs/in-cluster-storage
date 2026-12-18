@@ -36,7 +36,9 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer"
 	"github.com/google/uuid"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 type testServerHandle struct {
@@ -2074,6 +2076,7 @@ func TestStreamState_ClosedIsTerminal(t *testing.T) {
 		stateVerifying{},
 		stateReady{},
 		stateDegraded{err: &DegradedError{Cause: errors.New("other")}, truncateSeq: 1},
+		stateRefused{err: errors.New("refused")},
 		stateClosed{},
 	} {
 		if previous := stream.setStateLocked(next); previous != closedState {
@@ -2212,4 +2215,66 @@ func TestAppendWaitsWhileVerifying(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatalf("timed out waiting for Append to complete after handshake: %v", ctx.Err())
 	}
+}
+
+func TestSequenceGapRefusalIsTerminal(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	recorder := startRecordingBuffer(t)
+	streamID := uuid.New()
+	clientDir := t.TempDir()
+
+	store, _, err := wal.NewClientSegmentStore(clientDir, fmt.Sprintf("stream-%s", streamID.String()), 16*1024*1024)
+	if err != nil {
+		t.Fatalf("NewClientSegmentStore failed: %v", err)
+	}
+	payload := make([]byte, 64*1024)
+	// Exceed the HTTP/2 and bufconn buffers so stream.Send hits io.EOF
+	// after the server refuses sequence 5 and ends the stream.
+	for sequence := uint64(5); sequence < 105; sequence++ {
+		if err := store.Append(&wal.ClientRecord{StreamID: streamID, StreamSeq: sequence, Payload: payload}); err != nil {
+			t.Fatalf("store.Append(%d) failed: %v", sequence, err)
+		}
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("store.Close failed: %v", err)
+	}
+
+	gapStream, err := Open(ctx, clientDir, streamID, "passthrough://bufnet",
+		WithDialOptions(recorder.dialOptions...), WithClientID("gap-client"), WithoutFsync())
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := gapStream.Close(); err != nil {
+			t.Errorf("gapStream.Close failed: %v", err)
+		}
+	})
+	healthyStream := openTestStream(t, uuid.New(), recorder.dialOptions, WithClientID("healthy-client"))
+
+	waitError := gapStream.Wait(ctx, 5, Witness, false)
+	if status.Code(waitError) != codes.InvalidArgument || !strings.Contains(waitError.Error(), "sequence gap: expected 1, got 5") {
+		t.Fatalf("Wait(Witness) error = %v (code %v), want InvalidArgument sequence gap: expected 1, got 5", waitError, status.Code(waitError))
+	}
+	if _, appendError := gapStream.Append(ctx, []byte("after-refusal")); status.Code(appendError) != codes.InvalidArgument || !strings.Contains(appendError.Error(), "sequence gap") {
+		t.Fatalf("Append after refusal = %v (code %v), want InvalidArgument sequence gap", appendError, status.Code(appendError))
+	}
+
+	select {
+	case <-gapStream.(*streamImpl).replicationDone:
+	case <-ctx.Done():
+		t.Fatalf("replication loop did not exit after terminal refusal: %v", ctx.Err())
+	}
+	select {
+	case <-recorder.sessionEnded:
+	case <-ctx.Done():
+		t.Fatalf("server session did not end after terminal refusal: %v", ctx.Err())
+	}
+	if sessions := recorder.helloCount("gap-client"); sessions != 1 {
+		t.Fatalf("server saw %d sessions from gap-client, want 1", sessions)
+	}
+
+	appendAndWaitWitness(t, healthyStream, "healthy-1")
+	appendAndWaitWitness(t, healthyStream, "healthy-2")
 }
