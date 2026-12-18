@@ -157,7 +157,7 @@ func sendHelloAck(stream pb.WalBuffer_AppendServer) error {
 	if _, err := stream.Recv(); err != nil {
 		return err
 	}
-	return stream.Send(&pb.AppendResponse{Msg: &pb.AppendResponse_HelloAck{HelloAck: &pb.HelloAck{}}})
+	return stream.Send(&pb.AppendResponse{Msg: &pb.AppendResponse_HelloAck{HelloAck: &pb.HelloAck{Epoch: 1}}})
 }
 
 func TestWriterLock_TwoClientsReleaseOnCloseAndRefusalFailsAtOnce(t *testing.T) {

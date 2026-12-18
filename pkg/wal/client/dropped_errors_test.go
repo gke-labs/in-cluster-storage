@@ -227,6 +227,7 @@ func TestHandleHelloAck_TruncateFailureDegradedErr(t *testing.T) {
 	// Buffer witness watermark is 2, and buffer record payload differs (triggering divergence)
 	helloAck := &pb.HelloAck{
 		WitnessAckedStreamSeq: 2,
+		Epoch:                 1,
 	}
 
 	// Mock buffer tail returning different payload for seq 2
