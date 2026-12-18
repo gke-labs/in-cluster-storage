@@ -104,7 +104,7 @@ func NewOptions() *Options {
 		ServerCertDir:             "/etc/objectfs/certs/server",
 		FlushInterval:             1 * time.Hour,
 		WALDurability:             pb.WalDurability_LOCAL,
-		MetadataDurability:        pb.MetadataDurability_OPERATION,
+		MetadataDurability:        pb.MetadataDurability_BARRIER,
 		MetadataIndex:             "sqlite",
 		MetadataIndexCacheMB:      64,
 		MetadataCacheBytes:        64 * 1024 * 1024,

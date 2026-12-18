@@ -785,7 +785,7 @@ func NewVolume(volumeID string, backend ObjectStorageBackend, broadcaster *Event
 	v := &Volume{
 		defaults: volumeSettings{
 			consistencyMode:    pb.ConsistencyMode_STANDARD,
-			metadataDurability: pb.MetadataDurability_OPERATION,
+			metadataDurability: pb.MetadataDurability_BARRIER,
 			walDurability:      pb.WalDurability_LOCAL,
 		},
 		limits: volumeLimits{

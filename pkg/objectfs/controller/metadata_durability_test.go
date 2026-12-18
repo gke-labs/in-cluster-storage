@@ -19,9 +19,12 @@ package controller
 import (
 	"context"
 	"fmt"
+	"syscall"
 	"testing"
+	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/wal"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer/buffertest"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
 	"google.golang.org/protobuf/proto"
@@ -162,7 +165,7 @@ func runMetadataOperations(t *testing.T, ctx context.Context, server *Server, vo
 
 // TestMetadataDurability_Modes verifies that for each durability mode (barrier, per-operation,
 // unset), each of the 14 metadata operations makes the expected number of durability wait calls
-// (0 in barrier mode, 1 in per-operation and unset modes), and that a subsequent fsync barrier
+// (0 in barrier and unset modes, 1 in per-operation mode), and that a subsequent fsync barrier
 // in barrier mode collects durability by waiting on the newest commit sequence.
 func TestMetadataDurability_Modes(t *testing.T) {
 	testCases := []struct {
@@ -172,7 +175,7 @@ func TestMetadataDurability_Modes(t *testing.T) {
 	}{
 		{name: "barrier", mode: pb.MetadataDurability_BARRIER, wantWaits: 0},
 		{name: "operation", mode: pb.MetadataDurability_OPERATION, wantWaits: 1},
-		{name: "unset", mode: pb.MetadataDurability_METADATA_DURABILITY_UNSPECIFIED, wantWaits: 1},
+		{name: "unset", mode: pb.MetadataDurability_METADATA_DURABILITY_UNSPECIFIED, wantWaits: 0},
 	}
 
 	for _, testCase := range testCases {
@@ -239,6 +242,109 @@ func TestMetadataDurability_BarrierMode_StopCollectsDurability(t *testing.T) {
 	}
 	if lastWait := stream.lastWaitSequence.Load(); lastWait < expectedPosition {
 		t.Fatalf("expected lastWaitSequence >= %d, got %d", expectedPosition, lastWait)
+	}
+}
+
+// TestMetadataDurability_BarrierMode_StreamDegrades verifies through the real
+// WAL client's replication and acknowledgement path what a client sees in the
+// default barrier mode when the stream degrades between a metadata operation
+// and the next barrier: the operation succeeded, and Fsync reports EIO.
+func TestMetadataDurability_BarrierMode_StreamDegrades(t *testing.T) {
+	ctx := t.Context()
+	backend := NewMemoryBackend()
+	bufferTest, bufferCleanup := buffertest.Start(ctx, t, buffertest.WithBackend(backend))
+	defer bufferCleanup()
+
+	const volumeID = "vol-degrade-barrier"
+	streamID := StreamIDForVolume(volumeID)
+	walDir := t.TempDir()
+	realStore, recovered, err := wal.NewClientSegmentStore(walDir, fmt.Sprintf("stream-%s", streamID.String()), 100)
+	if err != nil {
+		t.Fatalf("NewClientSegmentStore: %v", err)
+	}
+	faultStore := &faultInjectingTruncateStore{SegmentStore: realStore, fail: true}
+	killClient := &killableWalBufferClient{WalBufferClient: bufferTest.Client}
+
+	realStream, err := walclient.Open(ctx, walDir, streamID, bufferTest.Target,
+		walclient.WithStore(faultStore, recovered),
+		walclient.WithGRPCClient(killClient),
+		walclient.WithDialOptions(bufferTest.DialOpts...),
+		walclient.WithoutFsync(),
+	)
+	if err != nil {
+		t.Fatalf("walclient.Open: %v", err)
+	}
+
+	// Default metadata durability is barrier; WAL durability is Witness.
+	server := NewTestServer(t, backend,
+		WithServerStreamFactory(func(string) (walclient.Stream, error) { return realStream, nil }),
+		WithServerDurability(walclient.Witness),
+	)
+	t.Cleanup(func() {
+		if err := server.Close(); err != nil {
+			t.Errorf("server.Close failed: %v", err)
+		}
+	})
+
+	mustCreate := func(name string) uint64 {
+		t.Helper()
+		response, err := server.CreateFile(ctx, &pb.CreateFileRequest{VolumeId: volumeID, ParentInode: 1, Name: name, Mode: 0644})
+		if err != nil || response.GetError() != 0 {
+			t.Fatalf("CreateFile(%s): err=%v response=%v", name, err, response)
+		}
+		return response.GetAttr().GetInode().GetIno()
+	}
+
+	// Establish a witness-acknowledged baseline before cutting replication.
+	seedIno := mustCreate("seed.txt")
+	if response, err := server.Fsync(ctx, &pb.FsyncRequest{VolumeId: volumeID, Inode: seedIno, Blocking: true}); err != nil || !response.GetSuccess() {
+		t.Fatalf("seed Fsync: err=%v response=%v", err, response)
+	}
+
+	// Cut replication so the next mutation stays unacknowledged locally.
+	killClient.Kill()
+
+	// In default barrier mode, CreateFile returns success without waiting for Witness.
+	firstIno := mustCreate("first.txt")
+
+	// Another writer commits a divergent record at the next buffer sequence so
+	// reconnect fails TruncateAfter and marks realStream degraded.
+	otherStream, err := walclient.Open(ctx, t.TempDir(), streamID, bufferTest.Target,
+		walclient.WithGRPCClient(bufferTest.Client),
+		walclient.WithDialOptions(bufferTest.DialOpts...),
+		walclient.WithoutFsync(),
+	)
+	if err != nil {
+		t.Fatalf("open otherStream: %v", err)
+	}
+	divergentSequence, err := otherStream.Append(ctx, []byte("divergent-record"))
+	if err != nil {
+		t.Fatalf("otherStream.Append: %v", err)
+	}
+	if err := otherStream.Wait(ctx, divergentSequence, walclient.Witness, false); err != nil {
+		t.Fatalf("otherStream.Wait: %v", err)
+	}
+	if err := otherStream.Close(); err != nil {
+		t.Fatalf("otherStream.Close: %v", err)
+	}
+
+	killClient.Revive()
+	deadline := time.Now().Add(5 * time.Second)
+	for realStream.Degraded() == nil && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if realStream.Degraded() == nil {
+		t.Fatal("real WAL stream did not enter degraded state after divergent reconnect")
+	}
+
+	response, err := server.Fsync(ctx, &pb.FsyncRequest{VolumeId: volumeID, Inode: firstIno, Blocking: true})
+	if err != nil || response.GetSuccess() || response.GetError() != int32(syscall.EIO) {
+		t.Fatalf("Fsync after degradation: got err=%v response=%v, want EIO", err, response)
+	}
+
+	// Subsequent mutating operations also fail with EIO once degraded.
+	if response, err := server.CreateFile(ctx, &pb.CreateFileRequest{VolumeId: volumeID, ParentInode: 1, Name: "after.txt", Mode: 0644}); err != nil || response.GetError() != int32(syscall.EIO) {
+		t.Fatalf("CreateFile after degradation: got err=%v response=%v, want EIO", err, response)
 	}
 }
 

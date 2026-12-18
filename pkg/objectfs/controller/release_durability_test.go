@@ -35,6 +35,7 @@ func TestVolumeRelease_GetAttrCompletesWhileDurabilityWaitBlocked(t *testing.T) 
 			return stream, nil
 		}),
 		WithServerDurability(walclient.Witness),
+		WithServerMetadataDurability(pb.MetadataDurability_OPERATION),
 	)
 
 	createResp, err := server.CreateFile(ctx, &pb.CreateFileRequest{

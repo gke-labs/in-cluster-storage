@@ -2965,7 +2965,10 @@ func TestStreamsDurabilityModes(t *testing.T) {
 	volumeID := "durability-vol"
 
 	// Create server with Witness durability
-	server := NewTestServer(t, backend, WithServerWAL(clientDir, target, walclient.Witness))
+	server := NewTestServer(t, backend,
+		WithServerWAL(clientDir, target, walclient.Witness),
+		WithServerMetadataDurability(pb.MetadataDurability_OPERATION),
+	)
 	defer func() { _ = server.Close() }()
 
 	ctx := t.Context()
@@ -3353,6 +3356,7 @@ func TestStreamsDurabilityConcurrency(t *testing.T) {
 			return fakeStream, nil
 		}),
 		WithServerDurability(walclient.Witness),
+		WithServerMetadataDurability(pb.MetadataDurability_OPERATION),
 	)
 	defer func() { _ = server.Close() }()
 
@@ -3447,6 +3451,7 @@ func TestStreamsDurabilityConcurrency(t *testing.T) {
 			return fakeStream2, nil
 		}),
 		WithServerDurability(walclient.Witness),
+		WithServerMetadataDurability(pb.MetadataDurability_OPERATION),
 	)
 	defer func() { _ = server2.Close() }()
 
@@ -3502,6 +3507,7 @@ func TestStreamsDurabilityConcurrencyAllMutations(t *testing.T) {
 			return fakeStream, nil
 		}),
 		WithServerDurability(walclient.Witness),
+		WithServerMetadataDurability(pb.MetadataDurability_OPERATION),
 	)
 	defer func() { _ = server.Close() }()
 
@@ -6990,9 +6996,15 @@ func TestSharedWALBufferConnectionAcrossVolumes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("vol-1 mkdir failed: %v", err)
 	}
+	if _, err := server.Fsync(ctx, &pb.FsyncRequest{VolumeId: "vol-1", Inode: 1, Blocking: true}); err != nil {
+		t.Fatalf("vol-1 fsync failed: %v", err)
+	}
 	_, err = testMkdir(ctx, server, "vol-2", "/dir2", 0755, 0, 0)
 	if err != nil {
 		t.Fatalf("vol-2 mkdir failed: %v", err)
+	}
+	if _, err := server.Fsync(ctx, &pb.FsyncRequest{VolumeId: "vol-2", Inode: 1, Blocking: true}); err != nil {
+		t.Fatalf("vol-2 fsync failed: %v", err)
 	}
 
 	vol1 := mustGetVolume(t, server, "vol-1")

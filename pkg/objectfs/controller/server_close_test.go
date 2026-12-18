@@ -147,6 +147,12 @@ func (c *killableWalBufferClient) Kill() {
 	}
 }
 
+func (c *killableWalBufferClient) Revive() {
+	c.mu.Lock()
+	c.killed = false
+	c.mu.Unlock()
+}
+
 type writerLockHarness struct {
 	t          *testing.T
 	backend    *MemoryBackend

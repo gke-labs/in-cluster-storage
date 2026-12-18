@@ -41,8 +41,8 @@ func mountCapability() []*csi.VolumeCapability {
 func TestMetadataDurability_CSIParameter(t *testing.T) {
 	ctx := t.Context()
 	environment := newDurabilityTestEnvironment(t, ctx)
-	// Server default is set to BARRIER (which differs from NewVolume's hardcoded default OPERATION).
-	server := environment.newServer(t, pb.MetadataDurability_BARRIER)
+	// Server default is set to OPERATION (which differs from NewVolume's default BARRIER).
+	server := environment.newServer(t, pb.MetadataDurability_OPERATION)
 	defer func() {
 		if err := server.Close(); err != nil {
 			t.Errorf("server.Close failed: %v", err)
@@ -70,7 +70,7 @@ func TestMetadataDurability_CSIParameter(t *testing.T) {
 		},
 		"volume-param-none": {
 			parameterValue:     "",
-			expectedMode:       pb.MetadataDurability_BARRIER,
+			expectedMode:       pb.MetadataDurability_OPERATION,
 			expectedStoredMode: pb.MetadataDurability_METADATA_DURABILITY_UNSPECIFIED,
 		},
 		"volume-param-invalid": {

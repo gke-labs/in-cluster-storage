@@ -161,7 +161,7 @@ func TestWalDurabilityFlag(t *testing.T) {
 }
 
 // TestMetadataDurabilityFlag verifies that the --metadata-durability flag registers with default
-// operation and accepts valid modes while rejecting unknown values with accepted ones listed.
+// barrier and accepts valid modes while rejecting unknown values with accepted ones listed.
 func TestMetadataDurabilityFlag(t *testing.T) {
 	options := NewOptions()
 	flagSet := flag.NewFlagSet("test", flag.ContinueOnError)
@@ -171,20 +171,20 @@ func TestMetadataDurabilityFlag(t *testing.T) {
 	if flagOption == nil {
 		t.Fatal("flag --metadata-durability not registered")
 	}
-	if flagOption.DefValue != "operation" {
-		t.Errorf("default value = %q, want operation", flagOption.DefValue)
-	}
-	if err := flagOption.Value.Set("barrier"); err != nil {
-		t.Fatalf("Set barrier failed: %v", err)
-	}
-	if options.MetadataDurability != pb.MetadataDurability_BARRIER {
-		t.Errorf("options.MetadataDurability = %v, want %v", options.MetadataDurability, pb.MetadataDurability_BARRIER)
+	if flagOption.DefValue != "barrier" {
+		t.Errorf("default value = %q, want barrier", flagOption.DefValue)
 	}
 	if err := flagOption.Value.Set("operation"); err != nil {
 		t.Fatalf("Set operation failed: %v", err)
 	}
 	if options.MetadataDurability != pb.MetadataDurability_OPERATION {
 		t.Errorf("options.MetadataDurability = %v, want %v", options.MetadataDurability, pb.MetadataDurability_OPERATION)
+	}
+	if err := flagOption.Value.Set("barrier"); err != nil {
+		t.Fatalf("Set barrier failed: %v", err)
+	}
+	if options.MetadataDurability != pb.MetadataDurability_BARRIER {
+		t.Errorf("options.MetadataDurability = %v, want %v", options.MetadataDurability, pb.MetadataDurability_BARRIER)
 	}
 	err := flagOption.Value.Set("invalid")
 	if err == nil || !strings.Contains(err.Error(), "barrier") || !strings.Contains(err.Error(), "operation") {
@@ -242,7 +242,7 @@ func TestOptionsParseAndValidate(t *testing.T) {
 		"--wal-target=127.0.0.1:50051",
 		"--port=8080",
 		"--wal-durability=permanent",
-		"--metadata-durability=barrier",
+		"--metadata-durability=operation",
 		"--csi-endpoint=unix:///tmp/csi.sock",
 	}
 	if err := flagSet.Parse(arguments); err != nil {
@@ -252,7 +252,7 @@ func TestOptionsParseAndValidate(t *testing.T) {
 	if options.Backend != "memory://" || options.MetadataDir != "/tmp/metadata" ||
 		options.WALDir != "/tmp/wal" || options.WALTarget != "127.0.0.1:50051" ||
 		options.Port != 8080 || options.WALDurability != pb.WalDurability_PERMANENT ||
-		options.MetadataDurability != pb.MetadataDurability_BARRIER ||
+		options.MetadataDurability != pb.MetadataDurability_OPERATION ||
 		options.CSIEndpoint != "unix:///tmp/csi.sock" {
 		t.Fatalf("parsed options mismatch: %+v", options)
 	}

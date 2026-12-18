@@ -1611,7 +1611,7 @@ spec:
   containers:
     - name: app
       image: alpine
-      command: ["/bin/sh", "-c", "echo 'node1-file-content' > /data/file1.txt && mkdir /data/nested && echo 'nested-data-1' > /data/nested/data.txt && sync && sleep 3600"]
+      command: ["/bin/sh", "-c", "echo 'node1-file-content' > /data/file1.txt && mkdir /data/nested && echo 'nested-data-1' > /data/nested/data.txt && sync /data/file1.txt /data/nested/data.txt && sleep 3600"]
       volumeMounts:
         - name: data
           mountPath: /data
@@ -1658,7 +1658,7 @@ spec:
   containers:
     - name: app
       image: alpine
-      command: ["/bin/sh", "-c", "cat /data/file1.txt && cat /data/nested/data.txt && echo 'node2-file-content' > /data/file2.txt && sync && sleep 3600"]
+      command: ["/bin/sh", "-c", "cat /data/file1.txt && cat /data/nested/data.txt && echo 'node2-file-content' > /data/file2.txt && sync /data/file2.txt && sleep 3600"]
       volumeMounts:
         - name: data
           mountPath: /data
@@ -1730,7 +1730,7 @@ spec:
 	// Under the stage-and-sync model (#245), even if the close-triggered sync is in-flight when the controller
 	// restarts, the client holds the chunks dirty and serves subsequent reads from its cache.
 	t.Logf("Writing final file on Node 1 (%s)", node1)
-	_, err = h.RunInPod(writerPodName, "default", "/bin/sh", "-c", "echo 'node1-final-content' > /data/final.txt && sync")
+	_, err = h.RunInPod(writerPodName, "default", "/bin/sh", "-c", "echo 'node1-final-content' > /data/final.txt && sync /data/final.txt")
 	if err != nil {
 		t.Fatalf("Failed to write final.txt on Node 1: %v", err)
 	}
@@ -2425,6 +2425,7 @@ spec:
 	workloadScript := `#!/bin/sh
 set -e
 mkdir -p /tmp/manifest /tmp/src/dir1 /tmp/src/dir2 /data/dir1 /data/dir2
+sync /data/dir1 /data/dir2
 
 write_file() {
   file="$1"
@@ -2659,7 +2660,7 @@ spec:
 	t.Logf("Writing staged data and holding file open in writer pod")
 	expectedContent := "durable staged data surviving controller kill and daemon re-push"
 	holderCmd := fmt.Sprintf(
-		`sh -c 'echo $$ > /tmp/holder.pid; exec 3>/data/staged.txt; printf "%%s" %q >&3; echo ready > /tmp/holder.ready; exec sleep 600' </dev/null >/dev/null 2>&1 &`,
+		`sh -c 'echo $$ > /tmp/holder.pid; exec 3>/data/staged.txt; sync /data; printf "%%s" %q >&3; echo ready > /tmp/holder.ready; exec sleep 600' </dev/null >/dev/null 2>&1 &`,
 		expectedContent,
 	)
 	if _, err := h.RunInPod(writerPodName, "default", "/bin/sh", "-c", holderCmd); err != nil {
