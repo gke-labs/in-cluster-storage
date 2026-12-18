@@ -217,10 +217,7 @@ func TestSnapshotCatalog_NamesSurviveRestart(t *testing.T) {
 	runBothMetadataModes(t, func(t *testing.T, environment *snapshotCatalogEnvironment, fresh bool) {
 		ctx, volumeID := t.Context(), "catalog-names-survive-restart"
 		server := environment.startServer(t, false)
-		volume, err := server.GetVolume(volumeID)
-		if err != nil {
-			t.Fatalf("GetVolume failed: %v", err)
-		}
+		volume := mustCreateVolume(t, server, volumeID)
 		writeAndSnapshot(t, ctx, server, volumeID, "/a.txt", "alpha", true, "alpha")
 		writeFileContent(t, ctx, server, volumeID, "/p1.txt", "periodic-1", true)
 		if err := volume.FlushToBackend(ctx); err != nil {
@@ -238,6 +235,7 @@ func TestSnapshotCatalog_NamesSurviveRestart(t *testing.T) {
 		if len(names) != 5 {
 			t.Fatalf("expected 5 snapshots (3 named + 2 periodic), got %v", names)
 		}
+		var err error
 		volume, err = server.GetVolume(volumeID)
 		if err != nil {
 			t.Fatalf("GetVolume after restart failed: %v", err)
@@ -265,6 +263,7 @@ func TestSnapshotCatalog_RestoreAndCreateAcrossRestarts(t *testing.T) {
 	runBothMetadataModes(t, func(t *testing.T, environment *snapshotCatalogEnvironment, fresh bool) {
 		ctx, volumeID := t.Context(), "catalog-restore-create"
 		server := environment.startServer(t, false)
+		mustCreateVolume(t, server, volumeID)
 		writeAndSnapshot(t, ctx, server, volumeID, "/doc.txt", "v-alpha", true, "alpha")
 		writeAndSnapshot(t, ctx, server, volumeID, "/doc.txt", "v-beta", false, "beta")
 		writeAndSnapshot(t, ctx, server, volumeID, "/doc.txt", "v-gamma", false, "gamma")
@@ -295,6 +294,7 @@ func TestSnapshotCatalog_CloneAfterRestart(t *testing.T) {
 	runBothMetadataModes(t, func(t *testing.T, environment *snapshotCatalogEnvironment, fresh bool) {
 		ctx, sourceID, cloneID := t.Context(), "catalog-clone-source", "catalog-clone-target"
 		server := environment.startServer(t, false)
+		mustCreateVolume(t, server, sourceID)
 		writeAndSnapshot(t, ctx, server, sourceID, "/doc.txt", "from-alpha", true, "alpha")
 		writeAndSnapshot(t, ctx, server, sourceID, "/doc.txt", "from-beta", false, "beta")
 
@@ -335,6 +335,7 @@ func TestSnapshotCatalog_DeleteAndRetry(t *testing.T) {
 	runBothMetadataModes(t, func(t *testing.T, environment *snapshotCatalogEnvironment, fresh bool) {
 		ctx, volumeID := t.Context(), "catalog-delete-retry"
 		server := environment.startServer(t, false)
+		mustCreateVolume(t, server, volumeID)
 		writeAndSnapshot(t, ctx, server, volumeID, "/a.txt", "alpha", true, "alpha")
 		writeAndSnapshot(t, ctx, server, volumeID, "/b.txt", "beta", true, "beta")
 		writeAndSnapshot(t, ctx, server, volumeID, "/c.txt", "gamma", true, "gamma")
@@ -376,6 +377,7 @@ func TestSnapshotCatalog_DuplicateRefusedAndSharedObject(t *testing.T) {
 	runBothMetadataModes(t, func(t *testing.T, environment *snapshotCatalogEnvironment, fresh bool) {
 		ctx, volumeID := t.Context(), "catalog-duplicate-shared"
 		server := environment.startServer(t, false)
+		mustCreateVolume(t, server, volumeID)
 		writeAndSnapshot(t, ctx, server, volumeID, "/doc.txt", "shared-v1", true, "first")
 
 		if _, err := server.CreateSnapshot(ctx, &pb.CreateSnapshotRequest{VolumeId: volumeID, Name: "first"}); status.Code(err) != codes.AlreadyExists {
@@ -416,11 +418,8 @@ func TestSnapshotCatalog_MissingObjectEntry(t *testing.T) {
 	runBothMetadataModes(t, func(t *testing.T, environment *snapshotCatalogEnvironment, fresh bool) {
 		ctx, volumeID := t.Context(), "catalog-missing-object"
 		server := environment.startServer(t, false)
+		volume := mustCreateVolume(t, server, volumeID)
 		writeAndSnapshot(t, ctx, server, volumeID, "/doc.txt", "v1", true, "alpha")
-		volume, err := server.GetVolume(volumeID)
-		if err != nil {
-			t.Fatalf("GetVolume failed: %v", err)
-		}
 		pointers, err := volume.ListSnapshots(ctx)
 		if err != nil || len(pointers) != 1 {
 			t.Fatalf("ListSnapshots = (%v, %v)", pointers, err)
@@ -458,6 +457,7 @@ func TestSnapshotCatalog_FailedEntryWriteListsByFileNameAndRetries(t *testing.T)
 	runBothMetadataModes(t, func(t *testing.T, environment *snapshotCatalogEnvironment, fresh bool) {
 		ctx, volumeID := t.Context(), "catalog-failed-entry-write"
 		server := environment.startServer(t, false)
+		mustCreateVolume(t, server, volumeID)
 		writeAndSnapshot(t, ctx, server, volumeID, "/a.txt", "alpha", true, "alpha")
 
 		writeFileContent(t, ctx, server, volumeID, "/x.txt", "xray", true)
@@ -488,12 +488,9 @@ func TestSnapshotCatalog_UntrustedEntriesAndBackendErrors(t *testing.T) {
 	environment := newSnapshotCatalogEnvironment(t)
 
 	server := environment.startServer(t, false)
+	volume := mustCreateVolume(t, server, volumeID)
 	writeAndSnapshot(t, ctx, server, volumeID, "/a.txt", "alpha", true, "alpha")
 	writeAndSnapshot(t, ctx, server, volumeID, "/b.txt", "beta", true, "beta")
-	volume, err := server.GetVolume(volumeID)
-	if err != nil {
-		t.Fatalf("GetVolume failed: %v", err)
-	}
 
 	environment.backend.setFault(&environment.backend.failList, catalogPrefix, objectstore.ErrUnavailable, false)
 	if _, err := server.ListSnapshots(ctx, &pb.ListSnapshotsRequest{VolumeId: volumeID}); err == nil {

@@ -29,10 +29,7 @@ import (
 func newStagedDropVolume(t *testing.T, backend ObjectStorageBackend) (*Server, *Volume) {
 	t.Helper()
 	server := NewTestServer(t, backend)
-	volume, err := server.getOrCreateVolume(t.Context(), "test-vol")
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
+	volume := mustCreateVolume(t, server, "test-vol")
 	return server, volume
 }
 
@@ -277,7 +274,11 @@ func TestRelease_PreRestartHandleDoesNotCloseReusedHandle(t *testing.T) {
 		t.Fatalf("firstServer.Close failed: %v", err)
 	}
 
-	secondServer, volume := newStagedDropVolume(t, backend)
+	secondServer := NewTestServer(t, backend)
+	volume, err := secondServer.getOrCreateVolume(ctx, "test-vol")
+	if err != nil {
+		t.Fatalf("getOrCreateVolume failed: %v", err)
+	}
 	newInode, newHandle := createFileHandle(t, secondServer, "/after-restart.bin")
 	if newHandle != oldHandle || newInode == oldInode {
 		t.Fatalf("want reused handle %d on distinct inode, got handle=%d inode=%d (old inode=%d)", oldHandle, newHandle, newInode, oldInode)

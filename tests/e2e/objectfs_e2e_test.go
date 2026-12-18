@@ -400,11 +400,23 @@ spec:
 	return h, ns
 }
 
+// createVolumeViaAdminPod explicitly creates volumeID on the controller via
+// `objectfsctl volumes create` (which calls CSI CreateVolume) before pods mount it.
+func createVolumeViaAdminPod(t *testing.T, h *Harness, volumeID string) {
+	t.Helper()
+	out, err := h.RunInPod("objectfs-admin-pod", "default",
+		"objectfsctl", "--server", "objectfs-controller:50051", "volumes", "create", volumeID)
+	if err != nil {
+		t.Fatalf("failed to create volume %s via objectfsctl: %v\nOutput:\n%s", volumeID, err, out)
+	}
+}
+
 func TestObjectFSE2E(t *testing.T) {
 	requireE2EGroup(t, "core")
 
 	h, ns := setupSharedObjectFSCluster(t)
 	volumeID := fmt.Sprintf("objectfs-test-vol-%s", ns)
+	createVolumeViaAdminPod(t, h, volumeID)
 
 	// Step 1: Run Pod 1 that writes a file
 	pod1Name := "objectfs-pod-1"
@@ -957,6 +969,7 @@ func TestObjectFSPersistentE2E(t *testing.T) {
 
 	h, ns := setupSharedObjectFSCluster(t)
 	volumeID := fmt.Sprintf("persistent-s3-test-vol-%s", ns)
+	createVolumeViaAdminPod(t, h, volumeID)
 
 	// Step 1: Write initial files to the persistent volume
 	pod1Name := "persistent-pod-1"
@@ -1108,6 +1121,7 @@ func TestObjectFSXAttrE2E(t *testing.T) {
 
 	h, ns := setupSharedObjectFSCluster(t)
 	volumeID := fmt.Sprintf("objectfs-xattr-vol-%s", ns)
+	createVolumeViaAdminPod(t, h, volumeID)
 
 	podName := "objectfs-xattr-pod"
 	podYaml := fmt.Sprintf(`
@@ -1597,6 +1611,7 @@ func TestObjectFSMultiNodeFailoverE2E(t *testing.T) {
 	t.Logf("Running 2-node failover test across Node 1 (%s) and Node 2 (%s)", node1, node2)
 
 	volumeID := "failover-s3-test-vol"
+	createVolumeViaAdminPod(t, h, volumeID)
 
 	// Step 1: Start a long-running writer pod on node1 that writes files and fsyncs
 	writerPodName := "failover-writer-pod"
@@ -1794,6 +1809,7 @@ func TestObjectFSCrossNodeVisibilityE2E(t *testing.T) {
 
 	h, node1, node2 := setupObjectFSMultiNodeCluster(t)
 	volumeID := "cross-node-vis-vol"
+	createVolumeViaAdminPod(t, h, volumeID)
 
 	t.Cleanup(func() {
 		if t.Failed() {
@@ -2107,6 +2123,7 @@ func TestObjectFSXAttrCrossNodeE2E(t *testing.T) {
 
 	h, node1, node2 := setupObjectFSMultiNodeCluster(t)
 	volumeID := "cross-node-xattr-vol"
+	createVolumeViaAdminPod(t, h, volumeID)
 
 	t.Cleanup(func() {
 		if t.Failed() {
@@ -2230,6 +2247,7 @@ func TestObjectFSCloseToOpenE2E(t *testing.T) {
 
 	h, node1, node2 := setupObjectFSMultiNodeCluster(t)
 	volumeID := "c2o-barrier-e2e-vol"
+	createVolumeViaAdminPod(t, h, volumeID)
 
 	t.Cleanup(func() {
 		if t.Failed() {
@@ -2387,6 +2405,7 @@ func TestObjectFSControllerCrashMidWriteE2E(t *testing.T) {
 
 	h, node1, node2 := setupObjectFSMultiNodeCluster(t)
 	volumeID := "crash-midwrite-vol"
+	createVolumeViaAdminPod(t, h, volumeID)
 
 	writerPodName := "crash-writer-pod"
 	writerPodYaml := fmt.Sprintf(`
@@ -2613,6 +2632,7 @@ func TestObjectFSControllerKillWithStagedDataE2E(t *testing.T) {
 
 	h, node1, node2 := setupObjectFSMultiNodeCluster(t)
 	volumeID := "kill-staged-data-vol"
+	createVolumeViaAdminPod(t, h, volumeID)
 
 	writerPodName := "kill-staged-writer-pod"
 	writerPodYaml := fmt.Sprintf(`
@@ -2759,6 +2779,7 @@ func TestObjectFSControllerOutageE2E(t *testing.T) {
 
 	h, node1, node2 := setupObjectFSMultiNodeCluster(t)
 	volumeID := "outage-test-vol"
+	createVolumeViaAdminPod(t, h, volumeID)
 
 	pod1Name := "outage-pod-1"
 	pod1Yaml := fmt.Sprintf(`
@@ -2930,6 +2951,7 @@ func TestObjectFSWalBufferRestartE2E(t *testing.T) {
 
 	h, node1, _ := setupObjectFSMultiNodeCluster(t)
 	volumeID := "wal-restart-vol"
+	createVolumeViaAdminPod(t, h, volumeID)
 
 	writerPodName := "wal-writer-pod"
 	writerPodYaml := fmt.Sprintf(`
@@ -3146,6 +3168,7 @@ func TestObjectFSWalBufferInFlightFsyncAcrossKillE2E(t *testing.T) {
 
 	h, node1, _ := setupObjectFSMultiNodeCluster(t)
 	volumeID := "wal-inflight-fsync-vol"
+	createVolumeViaAdminPod(t, h, volumeID)
 
 	writerPodName := "wal-inflight-writer-pod"
 	writerPodYaml := fmt.Sprintf(`

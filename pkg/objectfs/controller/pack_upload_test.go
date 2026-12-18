@@ -97,10 +97,7 @@ func TestSync_WaitsForInFlightUpload(t *testing.T) {
 	}()
 
 	volumeID := "test-sync-wait-vol"
-	vol, err := server.getOrCreateVolume(t.Context(), volumeID)
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
+	vol := mustCreateVolume(t, server, volumeID)
 
 	createResponse, err := testCreateFile(ctx, server, volumeID, "/test.bin", 0644, nil, 0, 0)
 	if err != nil || createResponse.GetError() != 0 {
@@ -161,10 +158,7 @@ func TestSync_FailedBackgroundUploadRetriedBySync(t *testing.T) {
 		}()
 
 		volumeID := "test-fail-retry-success-vol"
-		vol, err := server.getOrCreateVolume(t.Context(), volumeID)
-		if err != nil {
-			t.Fatalf("getOrCreateVolume failed: %v", err)
-		}
+		vol := mustCreateVolume(t, server, volumeID)
 
 		createResponse, err := testCreateFile(ctx, server, volumeID, "/retry.bin", 0644, nil, 0, 0)
 		if err != nil || createResponse.GetError() != 0 {
@@ -229,10 +223,7 @@ func TestSync_FailedBackgroundUploadRetriedBySync(t *testing.T) {
 		}()
 
 		volumeID := "test-fail-retry-surfaces-vol"
-		vol, err := server.getOrCreateVolume(t.Context(), volumeID)
-		if err != nil {
-			t.Fatalf("getOrCreateVolume failed: %v", err)
-		}
+		vol := mustCreateVolume(t, server, volumeID)
 
 		createResponse, err := testCreateFile(ctx, server, volumeID, "/retry_fail.bin", 0644, nil, 0, 0)
 		if err != nil || createResponse.GetError() != 0 {
@@ -287,10 +278,7 @@ func TestSync_DoesNotPayForPacksSealedEarlier(t *testing.T) {
 	}()
 
 	volumeID := "test-sync-early-sealed-vol"
-	vol, err := server.getOrCreateVolume(t.Context(), volumeID)
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
+	vol := mustCreateVolume(t, server, volumeID)
 
 	createResponse, err := testCreateFile(ctx, server, volumeID, "/early.bin", 0644, nil, 0, 0)
 	if err != nil || createResponse.GetError() != 0 {
@@ -369,10 +357,7 @@ func TestSync_UploadsPackUnderVolumePrefix(t *testing.T) {
 	}()
 
 	volumeID := "pack-key-vol"
-	volume, err := server.getOrCreateVolume(ctx, volumeID)
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
+	volume := mustCreateVolume(t, server, volumeID)
 	createResponse, err := testCreateFile(ctx, server, volumeID, "/data.bin", 0644, nil, 0, 0)
 	if err != nil || createResponse.GetError() != 0 {
 		t.Fatalf("CreateFile failed: %v", err)
@@ -437,10 +422,7 @@ func TestFileChunk_RecordsPackTime(t *testing.T) {
 	}()
 
 	volumeID := "chunk-pack-time-vol"
-	volume, err := server.getOrCreateVolume(ctx, volumeID)
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
+	volume := mustCreateVolume(t, server, volumeID)
 	readPackTime := func(ino uint64) int64 {
 		t.Helper()
 		message, ok, err := volume.View().Get(ctx, "objectfs.v1alpha1.FileChunk", pb.FileChunkKey(ino, 0))
@@ -522,10 +504,7 @@ func TestManifestAndGetBlob_CarryPackTime(t *testing.T) {
 	}()
 
 	const volumeID = "manifest-pack-time-vol"
-	volume, err := server.getOrCreateVolume(ctx, volumeID)
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
+	volume := mustCreateVolume(t, server, volumeID)
 
 	const chunkSize = 64 * 1024
 	chunks := [][]byte{bytes.Repeat([]byte("A"), chunkSize), bytes.Repeat([]byte("B"), chunkSize)}

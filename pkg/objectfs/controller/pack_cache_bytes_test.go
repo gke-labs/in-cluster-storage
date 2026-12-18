@@ -67,10 +67,7 @@ func TestControllerPackCacheBytesAccounting(t *testing.T) {
 	}
 
 	volume1ID := "test-cache-bytes-volume-1"
-	volume1, err := server.getOrCreateVolume(t.Context(), volume1ID)
-	if err != nil {
-		t.Fatalf("getOrCreateVolume volume 1 failed: %v", err)
-	}
+	volume1 := mustCreateVolume(t, server, volume1ID)
 
 	createResponse1, err := testCreateFile(ctx, server, volume1ID, "/file1.bin", 0644, nil, 0, 0)
 	if err != nil || createResponse1.GetError() != 0 {
@@ -85,10 +82,7 @@ func TestControllerPackCacheBytesAccounting(t *testing.T) {
 	waitForPackState(t, volume1, 1, packUploaded)
 
 	volume2ID := "test-cache-bytes-volume-2"
-	volume2, err := server.getOrCreateVolume(t.Context(), volume2ID)
-	if err != nil {
-		t.Fatalf("getOrCreateVolume volume 2 failed: %v", err)
-	}
+	volume2 := mustCreateVolume(t, server, volume2ID)
 
 	createResponse2, err := testCreateFile(ctx, server, volume2ID, "/file2.bin", 0644, nil, 0, 0)
 	if err != nil || createResponse2.GetError() != 0 {

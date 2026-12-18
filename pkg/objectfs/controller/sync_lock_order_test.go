@@ -74,11 +74,9 @@ func TestSyncAndCloseFsyncLockOrder(t *testing.T) {
 		callTimeout       = 5 * time.Second
 	)
 
-	primaryVolume, err := server.getOrCreateVolume(t.Context(), primaryVolumeID)
-	if err != nil {
-		t.Fatalf("getOrCreateVolume(%s) failed: %v", primaryVolumeID, err)
-	}
+	primaryVolume := mustCreateVolume(t, server, primaryVolumeID)
 	primaryVolume.SetConsistencyMode(pb.ConsistencyMode_CLOSE_TO_OPEN)
+	mustCreateVolume(t, server, unrelatedVolumeID)
 
 	createFile := func(volumeID, name string) uint64 {
 		t.Helper()

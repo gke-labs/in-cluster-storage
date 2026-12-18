@@ -37,8 +37,11 @@ func TestVolumeRelease_GetAttrCompletesWhileDurabilityWaitBlocked(t *testing.T) 
 		WithServerDurability(walclient.Witness),
 	)
 
+	volumeID := "test-release-durability-vol"
+	volume := mustCreateVolume(t, server, volumeID)
+
 	createResp, err := server.CreateFile(ctx, &pb.CreateFileRequest{
-		VolumeId:    "test-release-durability-vol",
+		VolumeId:    volumeID,
 		ParentInode: 1,
 		Name:        "orphan.txt",
 		Mode:        0644,
@@ -48,11 +51,6 @@ func TestVolumeRelease_GetAttrCompletesWhileDurabilityWaitBlocked(t *testing.T) 
 	}
 	ino := createResp.GetAttr().GetInode().GetIno()
 	fh := createResp.GetFh()
-
-	volume, err := server.getOrCreateVolume(t.Context(), "test-release-durability-vol")
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
 
 	if _, err := volume.Unlink(ctx, &pb.UnlinkRequest{ParentInode: 1, Name: "orphan.txt"}); err != nil {
 		t.Fatalf("Unlink failed: %v", err)

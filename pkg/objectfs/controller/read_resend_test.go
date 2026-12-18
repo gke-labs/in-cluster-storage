@@ -48,6 +48,7 @@ func TestReadFile_ResendsWhenObjectStoreUnavailable(t *testing.T) {
 	t.Cleanup(func() { backend.unavailable.Store(false) })
 
 	volumeID := "test-read-resend"
+	volume := mustCreateVolume(t, server, volumeID)
 	created, err := server.CreateFile(ctx, &pb.CreateFileRequest{VolumeId: volumeID, ParentInode: 1, Name: "cold.bin", Mode: 0644})
 	if err != nil || created.GetError() != 0 {
 		t.Fatalf("CreateFile failed: err=%v errno=%d", err, created.GetError())
@@ -64,10 +65,6 @@ func TestReadFile_ResendsWhenObjectStoreUnavailable(t *testing.T) {
 		t.Fatalf("Fsync failed: err=%v errno=%d", err, synced.GetError())
 	}
 
-	volume, err := server.getOrCreateVolume(t.Context(), volumeID)
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
 	volume.evictAllUploadedPacksForTest()
 
 	backend.unavailable.Store(true)

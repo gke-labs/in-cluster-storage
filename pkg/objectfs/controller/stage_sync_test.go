@@ -167,6 +167,7 @@ func TestStageAndSync_SinglePackMultiInode(t *testing.T) {
 	server := NewTestServer(t, backend)
 	volumeID := "test-single-pack-vol"
 	defer func() { _ = server.Close() }()
+	mustCreateVolume(t, server, volumeID)
 
 	const numFiles = 5
 	const chunksPerFile = 4
@@ -263,6 +264,7 @@ func TestStageAndSync_CrossNodeVisibility(t *testing.T) {
 	server := NewTestServer(t, NewMemoryBackend())
 	volumeID := "test-cross-node-vol"
 	defer func() { _ = server.Close() }()
+	mustCreateVolume(t, server, volumeID)
 
 	initialContent := []byte("hello-initial-content")
 	createResp, err := testCreateFile(ctx, server, volumeID, "/shared.txt", 0644, initialContent, 0, 0)
@@ -338,6 +340,7 @@ func TestStageAndSync_ControllerCrashBeforeSyncRePush(t *testing.T) {
 	// Initial session
 	clientDir1 := t.TempDir()
 	server1 := NewTestServer(t, backend, WithServerWAL(clientDir1, target, walclient.Witness))
+	mustCreateVolume(t, server1, volumeID)
 	initialData := []byte("persisted-initial-data")
 	cResp, err := testCreateFile(ctx, server1, volumeID, "/file.txt", 0644, initialData, 0, 0)
 	if err != nil || cResp.GetError() != 0 {
@@ -427,6 +430,7 @@ func TestStageAndSync_TruncateComposition(t *testing.T) {
 	server := NewTestServer(t, NewMemoryBackend())
 	volumeID := "test-trunc-comp-vol"
 	defer func() { _ = server.Close() }()
+	mustCreateVolume(t, server, volumeID)
 
 	const cs = 64 * 1024
 
@@ -552,6 +556,7 @@ func TestStageAndSync_CoalesceWindowBurst(t *testing.T) {
 	server := NewTestServer(t, backend, WithServerSyncCoalesceWindow(200*time.Millisecond))
 	volumeID := "test-coalesce-burst-vol"
 	defer func() { _ = server.Close() }()
+	mustCreateVolume(t, server, volumeID)
 
 	const numFiles = 10
 	var wg sync.WaitGroup
@@ -613,6 +618,7 @@ func TestStageAndSync_BlockingFsyncPreemptsCoalesceWindow(t *testing.T) {
 	server := NewTestServer(t, backend, WithServerSyncCoalesceWindow(5*time.Second))
 	volumeID := "test-preempt-window-vol"
 	defer func() { _ = server.Close() }()
+	mustCreateVolume(t, server, volumeID)
 
 	// File 1 writes and issues non-blocking sync
 	cResp1, _ := testCreateFile(ctx, server, volumeID, "/file1.bin", 0644, nil, 0, 0)
@@ -673,6 +679,7 @@ func TestStageAndSync_CloseTriggerStartsCoalescedSyncImmediately(t *testing.T) {
 
 	// 1. Periodic non-blocking Fsync: must wait for the coalesce window
 	volPeriodic := "vol-periodic-wait"
+	mustCreateVolume(t, server, volPeriodic)
 	cResp1, _ := testCreateFile(ctx, server, volPeriodic, "/file1.bin", 0644, nil, 0, 0)
 	ino1 := cResp1.GetAttr().GetInode().GetIno()
 	_, _ = server.WriteFile(ctx, &pb.WriteFileRequest{
@@ -705,6 +712,7 @@ func TestStageAndSync_CloseTriggerStartsCoalescedSyncImmediately(t *testing.T) {
 
 	// 2. Close-triggered non-blocking Fsync: commits immediately without waiting for the window
 	volClose := "vol-close-immediate"
+	mustCreateVolume(t, server, volClose)
 	cResp2, _ := testCreateFile(ctx, server, volClose, "/file2.bin", 0644, nil, 0, 0)
 	ino2 := cResp2.GetAttr().GetInode().GetIno()
 	_, _ = server.WriteFile(ctx, &pb.WriteFileRequest{
@@ -745,6 +753,7 @@ func TestStageAndSync_CloseTriggerPreemptsActiveWindow(t *testing.T) {
 	server := NewTestServer(t, backend, WithServerSyncCoalesceWindow(10*time.Second))
 	volumeID := "test-close-preempt-window-vol"
 	defer func() { _ = server.Close() }()
+	mustCreateVolume(t, server, volumeID)
 
 	// File 1 writes and issues non-blocking CLOSE sync (starts floor window)
 	cResp1, _ := testCreateFile(ctx, server, volumeID, "/file1.bin", 0644, nil, 0, 0)
@@ -825,6 +834,7 @@ func TestStageAndSync_TenConcurrentCloseRequestsCoalesceIntoOnePack(t *testing.T
 	server := NewTestServer(t, backend, WithServerSyncCoalesceWindow(10*time.Second))
 	volumeID := "test-ten-concurrent-close-vol"
 	defer func() { _ = server.Close() }()
+	mustCreateVolume(t, server, volumeID)
 
 	const numFiles = 10
 	inodes := make([]uint64, numFiles)
@@ -891,6 +901,7 @@ func TestStageAndSync_CloseTriggerSyncsOnlyClosedInodeLeavesStagedWindow(t *test
 	server := NewTestServer(t, backend, WithServerSyncCoalesceWindow(500*time.Millisecond))
 	volumeID := "test-close-per-inode-vol"
 	defer func() { _ = server.Close() }()
+	mustCreateVolume(t, server, volumeID)
 
 	// 1. Inode B stages a large write (256 KiB) and issues non-blocking periodic Fsync
 	cRespB, _ := testCreateFile(ctx, server, volumeID, "/fileB.bin", 0644, nil, 0, 0)
@@ -1004,6 +1015,7 @@ func TestStageAndSync_NonBlockingSyncFailureSurfacesOnBlockingFsync(t *testing.T
 	server := NewTestServer(t, backend, WithServerSyncCoalesceWindow(50*time.Millisecond))
 	volumeID := "test-error-surface-vol"
 	defer func() { _ = server.Close() }()
+	mustCreateVolume(t, server, volumeID)
 
 	cResp, _ := testCreateFile(ctx, server, volumeID, "/err_file.bin", 0644, nil, 0, 0)
 	ino := cResp.GetAttr().GetInode().GetIno()
@@ -1045,6 +1057,7 @@ func TestStageAndSync_MaxStagingBytesEnforced(t *testing.T) {
 	server := NewTestServer(t, NewMemoryBackend(), WithServerMaxStagingBytes(128*1024))
 	volumeID := "test-staging-cap-vol"
 	defer func() { _ = server.Close() }()
+	mustCreateVolume(t, server, volumeID)
 
 	cResp, _ := testCreateFile(ctx, server, volumeID, "/cap.bin", 0644, nil, 0, 0)
 	ino := cResp.GetAttr().GetInode().GetIno()
@@ -1102,6 +1115,7 @@ func TestStageAndSync_EmptyCoalesceTimerFireDoesNotDeadlock(t *testing.T) {
 	s := NewTestServer(t, NewMemoryBackend(), WithServerSyncCoalesceWindow(50*time.Millisecond))
 	vol := "test-empty-coalesce-vol"
 	defer func() { _ = s.Close() }()
+	mustCreateVolume(t, s, vol)
 
 	cResp, err := testCreateFile(ctx, s, vol, "/tmpfile", 0644, nil, 0, 0)
 	if err != nil {
@@ -1145,13 +1159,15 @@ type gatedBackend struct {
 }
 
 func (b *gatedBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (blob.ObjectVersion, error) {
-	b.mu.Lock()
-	b.putCalls++
-	callNum := b.putCalls
-	b.mu.Unlock()
+	if strings.HasSuffix(key, ".pack") || strings.Contains(key, "blobs/") {
+		b.mu.Lock()
+		b.putCalls++
+		callNum := b.putCalls
+		b.mu.Unlock()
 
-	if callNum == 1 {
-		<-b.gate
+		if callNum == 1 {
+			<-b.gate
+		}
 	}
 	return b.ObjectStorageBackend.PutObject(ctx, volumeID, key, stream)
 }
@@ -1169,6 +1185,7 @@ func TestStageAndSync_NonBlockingSyncWaiterNotAcknowledgedByEarlierSync(t *testi
 	s := NewTestServer(t, gateBackend, WithServerSyncCoalesceWindow(50*time.Millisecond))
 	vol := "test-waiter-seq-vol"
 	defer func() { _ = s.Close() }()
+	mustCreateVolume(t, s, vol)
 
 	// 1. Stage file 1
 	c1, _ := testCreateFile(ctx, s, vol, "/file1.bin", 0644, nil, 0, 0)
@@ -1234,6 +1251,7 @@ func TestFsyncDurability_WithWAL_DurableAcrossRestart(t *testing.T) {
 	clientDir1 := t.TempDir()
 	volumeID := "test-durability-with-wal"
 	server1 := NewTestServer(t, backend, WithServerWAL(clientDir1, target, walclient.Witness))
+	mustCreateVolume(t, server1, volumeID)
 
 	// 1. Create /f and snapshot initial state
 	createResp, err := testCreateFile(ctx, server1, volumeID, "/f", 0644, nil, 0, 0)
@@ -1295,12 +1313,14 @@ type blockingPutBackend struct {
 }
 
 func (b *blockingPutBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (blob.ObjectVersion, error) {
-	select {
-	case <-b.blockCh:
-		return b.ObjectStorageBackend.PutObject(ctx, volumeID, key, stream)
-	case <-ctx.Done():
-		return blob.ObjectVersion{}, ctx.Err()
+	if strings.HasSuffix(key, ".pack") || strings.Contains(key, "blobs/") {
+		select {
+		case <-b.blockCh:
+		case <-ctx.Done():
+			return blob.ObjectVersion{}, ctx.Err()
+		}
 	}
+	return b.ObjectStorageBackend.PutObject(ctx, volumeID, key, stream)
 }
 
 func TestOpenBarrier_StagedInodeBlocksAndReturnsFreshAttrs(t *testing.T) {
@@ -1310,10 +1330,7 @@ func TestOpenBarrier_StagedInodeBlocksAndReturnsFreshAttrs(t *testing.T) {
 	defer func() { _ = server.Close() }()
 
 	volumeID := "test-barrier-staged-vol"
-	vol, err := server.getOrCreateVolume(t.Context(), volumeID)
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
+	vol := mustCreateVolume(t, server, volumeID)
 	vol.SetConsistencyMode(pb.ConsistencyMode_CLOSE_TO_OPEN)
 
 	// Create a file
@@ -1381,10 +1398,7 @@ func TestOpenBarrier_CleanInodeDoesNotBlock(t *testing.T) {
 	defer func() { _ = server.Close() }()
 
 	volumeID := "test-barrier-clean-vol"
-	vol, err := server.getOrCreateVolume(t.Context(), volumeID)
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
+	vol := mustCreateVolume(t, server, volumeID)
 	vol.SetConsistencyMode(pb.ConsistencyMode_CLOSE_TO_OPEN)
 
 	// Create clean file
@@ -1448,10 +1462,7 @@ func TestOpenBarrier_TimeoutReturnsEIO(t *testing.T) {
 	}()
 
 	volumeID := "test-barrier-timeout-vol"
-	vol, err := server.getOrCreateVolume(t.Context(), volumeID)
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
+	vol := mustCreateVolume(t, server, volumeID)
 	vol.SetConsistencyMode(pb.ConsistencyMode_CLOSE_TO_OPEN)
 
 	createResp, err := testCreateFile(ctx, server, volumeID, "/file.bin", 0644, nil, 0, 0)
@@ -1505,10 +1516,7 @@ func TestOpenBarrier_WaitsOnInFlightSync(t *testing.T) {
 	}()
 
 	volumeID := "test-barrier-wait-inflight-vol"
-	vol, err := server.getOrCreateVolume(t.Context(), volumeID)
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
+	vol := mustCreateVolume(t, server, volumeID)
 	vol.SetConsistencyMode(pb.ConsistencyMode_CLOSE_TO_OPEN)
 
 	createResp, err := testCreateFile(ctx, server, volumeID, "/inflight.bin", 0644, nil, 0, 0)
@@ -1614,10 +1622,7 @@ func TestOpenBarrier_DegradedReturnsEIOImmediately(t *testing.T) {
 	defer func() { _ = server.Close() }()
 
 	volumeID := "test-barrier-degraded-vol"
-	vol, err := server.getOrCreateVolume(t.Context(), volumeID)
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
+	vol := mustCreateVolume(t, server, volumeID)
 	vol.SetConsistencyMode(pb.ConsistencyMode_CLOSE_TO_OPEN)
 
 	createResp, err := testCreateFile(ctx, server, volumeID, "/degraded.bin", 0644, nil, 0, 0)
@@ -1677,10 +1682,7 @@ func TestWatchVolume_ConflictingConsistencyModeRejected(t *testing.T) {
 	defer func() { _ = server.Close() }()
 
 	volumeID := "test-watch-conflict-vol"
-	vol, err := server.getOrCreateVolume(t.Context(), volumeID)
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
+	vol := mustCreateVolume(t, server, volumeID)
 	if err := vol.PersistConsistencyMode(ctx, pb.ConsistencyMode_CLOSE_TO_OPEN); err != nil {
 		t.Fatalf("PersistConsistencyMode failed: %v", err)
 	}
@@ -1688,7 +1690,7 @@ func TestWatchVolume_ConflictingConsistencyModeRejected(t *testing.T) {
 	stream := &mockWatchStream{ctx: ctx}
 
 	// 1. Client requesting STANDARD on a CLOSE_TO_OPEN volume must be rejected with an error
-	err = server.WatchVolume(&pb.WatchVolumeRequest{
+	err := server.WatchVolume(&pb.WatchVolumeRequest{
 		VolumeId:        volumeID,
 		NodeId:          "node-1",
 		ConsistencyMode: pb.ConsistencyMode_STANDARD,
@@ -1874,10 +1876,7 @@ func newScratchStagingHelper(t *testing.T, volumeID string) *scratchStagingHelpe
 	rawBackend := NewMemoryBackend()
 	backend := newRecordingBackend(rawBackend)
 	server := NewTestServer(t, backend, WithServerMetadataDir(metadataDirectory))
-	volume, err := server.getOrCreateVolume(t.Context(), volumeID)
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
+	volume := mustCreateVolume(t, server, volumeID)
 
 	createResponse, err := testCreateFile(ctx, server, volumeID, "/testfile.bin", 0644, nil, 0, 0)
 	if err != nil || createResponse.GetError() != 0 {
@@ -2053,10 +2052,7 @@ func TestStagedPackRetainedUntilAllReferencingInodesCommit(t *testing.T) {
 		}
 	}()
 
-	volume, err := server.getOrCreateVolume(t.Context(), volumeID)
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
+	volume := mustCreateVolume(t, server, volumeID)
 
 	inspectPack := func(packID uint64) (bool, int, string) {
 		volume.stagingMu.Lock()
@@ -2177,10 +2173,7 @@ func TestPackObjectKeysDistinctAcrossRestart(t *testing.T) {
 		}
 	}()
 
-	volume, err := server.getOrCreateVolume(t.Context(), volumeID)
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
+	volume := mustCreateVolume(t, server, volumeID)
 
 	createResponse1, err := testCreateFile(ctx, server, volumeID, "/file1.bin", 0644, nil, 0, 0)
 	if err != nil || createResponse1.GetError() != 0 {
@@ -2249,6 +2242,7 @@ func TestLocalPackRead_NoBackendRoundTripOnCommittedRead(t *testing.T) {
 	backend := newRecordingBackend(NewMemoryBackend())
 	server := NewTestServer(t, backend, WithServerMaxStagingBytes(64*1024*1024))
 	volumeID := "test-local-pack-read-vol"
+	vol := mustCreateVolume(t, server, volumeID)
 
 	createResp, err := testCreateFile(ctx, server, volumeID, "/chunk.bin", 0644, nil, 0, 0)
 	if err != nil || createResp.GetError() != 0 {
@@ -2282,10 +2276,6 @@ func TestLocalPackRead_NoBackendRoundTripOnCommittedRead(t *testing.T) {
 	}
 
 	// 3. Evict pack by reducing staging capacity and verify fallback to backend GetObject
-	vol, err := server.getOrCreateVolume(t.Context(), volumeID)
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
 	vol.evictAllUploadedPacksForTest()
 
 	postResp, err := server.ReadFile(ctx, &pb.ReadFileRequest{VolumeId: volumeID, Inode: ino, Size: int64(len(payload))})
@@ -2371,6 +2361,7 @@ func TestSync_SingleDurabilityWaitPerCommit(t *testing.T) {
 			}()
 
 			volumeID := "test-single-wait-" + strings.ToLower(testCase.name)
+			mustCreateVolume(t, server, volumeID)
 			createResponse, err := testCreateFile(ctx, server, volumeID, "/multi_chunk.bin", 0644, nil, 0, 0)
 			if err != nil || createResponse.GetError() != 0 {
 				t.Fatalf("testCreateFile failed: %v (code %d)", err, createResponse.GetError())
@@ -2436,10 +2427,7 @@ func TestStagingSlotSeals_RotationAndMetrics(t *testing.T) {
 	server := NewTestServer(t, NewMemoryBackend(), WithServerMaxStagingBytes(256*1024*1024))
 	volumeID := "test-slot-seals-vol"
 
-	vol, err := server.getOrCreateVolume(t.Context(), volumeID)
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
+	vol := mustCreateVolume(t, server, volumeID)
 
 	cResp, err := testCreateFile(ctx, server, volumeID, "/slot_test.bin", 0644, nil, 0, 0)
 	if err != nil || cResp.GetError() != 0 {
@@ -2530,10 +2518,7 @@ func TestCloseToOpen_MultiChunkBarrierRepro(t *testing.T) {
 		}
 	})
 
-	volume, err := server.getOrCreateVolume(t.Context(), volumeID)
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
+	volume := mustCreateVolume(t, server, volumeID)
 	volume.SetConsistencyMode(pb.ConsistencyMode_CLOSE_TO_OPEN)
 
 	createResponse, err := testCreateFile(ctx, server, volumeID, "/multi_16m.bin", 0644, nil, 0, 0)
@@ -2661,10 +2646,7 @@ func TestCloseToOpen_MultiChunkBarrierRepro(t *testing.T) {
 func setupStagedVolume(t *testing.T, backend ObjectStorageBackend, opts ...ServerOption) (*Server, *Volume, uint64) {
 	t.Helper()
 	server := NewTestServer(t, backend, opts...)
-	volume, err := server.getOrCreateVolume(t.Context(), "test-vol")
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
+	volume := mustCreateVolume(t, server, "test-vol")
 	createResp, err := testCreateFile(t.Context(), server, "test-vol", "/test.bin", 0644, nil, 0, 0)
 	if err != nil || createResp.GetError() != 0 {
 		t.Fatalf("CreateFile failed: %v", err)
@@ -2895,20 +2877,16 @@ func TestStageAndSync_EmptySyncFinishPreservesConcurrentSync(t *testing.T) {
 		WithServerDurability(walclient.Permanent),
 	)
 	volumeID := "test-empty-sync-race"
+	volume := mustCreateVolume(t, server, volumeID)
 	var realSyncPanic any
 	defer func() {
 		if realSyncPanic != nil {
 			// If the real sync panicked while holding stagingMu, release the orphaned
 			// lock so server.Close does not deadlock during cleanup.
-			volume, err := server.getOrCreateVolume(t.Context(), volumeID)
-			if err != nil {
-				t.Errorf("getOrCreateVolume failed during cleanup: %v", err)
-			} else if volume != nil {
-				if volume.stagingMu.TryLock() {
-					volume.stagingMu.Unlock()
-				} else {
-					volume.stagingMu.Unlock()
-				}
+			if volume.stagingMu.TryLock() {
+				volume.stagingMu.Unlock()
+			} else {
+				volume.stagingMu.Unlock()
 			}
 		}
 		if err := server.Close(); err != nil {
@@ -3030,10 +3008,6 @@ func TestStageAndSync_EmptySyncFinishPreservesConcurrentSync(t *testing.T) {
 		t.Fatalf("ReadFile failed: err=%v, resp=%v", err, readResponse)
 	}
 
-	volume, err := server.getOrCreateVolume(t.Context(), volumeID)
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
 	volume.stagingMu.Lock()
 	if volume.currentSync != nil {
 		t.Fatalf("expected volume to be idle after real sync finished, got currentSync=%+v", volume.currentSync)
@@ -3054,10 +3028,7 @@ func TestServer_Shutdown_ParkedUploadsTimeoutPreservesVolumes(t *testing.T) {
 	volume2ID := "test-parked-vol-2"
 
 	setupVolume := func(volumeID string) (*Volume, uint64) {
-		volume, err := server.getOrCreateVolume(t.Context(), volumeID)
-		if err != nil {
-			t.Fatalf("getOrCreateVolume %s failed: %v", volumeID, err)
-		}
+		volume := mustCreateVolume(t, server, volumeID)
 		createResp, err := testCreateFile(ctx, server, volumeID, "/file.bin", 0644, nil, 0, 0)
 		if err != nil || createResp.GetError() != 0 {
 			t.Fatalf("CreateFile %s failed: %v", volumeID, err)
@@ -3134,10 +3105,7 @@ func TestServer_Shutdown_FlushesStagedData(t *testing.T) {
 	server := NewTestServer(t, backend)
 	volumeID := "test-shutdown-flush-vol"
 
-	volume, err := server.getOrCreateVolume(t.Context(), volumeID)
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
+	volume := mustCreateVolume(t, server, volumeID)
 
 	createResp, err := testCreateFile(ctx, server, volumeID, "/test.bin", 0644, nil, 0, 0)
 	if err != nil || createResp.GetError() != 0 {
@@ -3190,10 +3158,7 @@ func TestStageAndSync_SingleInFlightSyncRuleFailsLoudly(t *testing.T) {
 	}()
 
 	volumeID := "test-single-sync-rule"
-	volume, err := server.getOrCreateVolume(t.Context(), volumeID)
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
+	volume := mustCreateVolume(t, server, volumeID)
 
 	volume.stagingMu.Lock()
 	existingOperation := &syncOperation{

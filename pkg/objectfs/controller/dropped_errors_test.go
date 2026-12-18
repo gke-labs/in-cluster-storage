@@ -448,13 +448,10 @@ func TestRegression_ShutdownFlushFailureSurfacedInClose(t *testing.T) {
 	server := NewTestServer(t, backend, WithServerSyncTimeout(1*time.Second))
 
 	volumeID := "test-vol-shutdown-flush"
-	vol, err := server.GetVolume(volumeID)
-	if err != nil {
-		t.Fatalf("GetVolume failed: %v", err)
-	}
+	vol := mustCreateVolume(t, server, volumeID)
 
 	// Create a file to ensure there is state that needs flushing
-	_, err = vol.CreateFile(ctx, &pb.CreateFileRequest{ParentInode: 1, Name: "test.txt", Mode: 0644, InitialContent: []byte("data"), Uid: 1000, Gid: 1000})
+	_, err := vol.CreateFile(ctx, &pb.CreateFileRequest{ParentInode: 1, Name: "test.txt", Mode: 0644, InitialContent: []byte("data"), Uid: 1000, Gid: 1000})
 	if err != nil {
 		t.Fatalf("CreateFile failed: %v", err)
 	}
@@ -554,10 +551,7 @@ func TestVolumeLoad_SnapshotErrors(t *testing.T) {
 			wantContent := []byte("snapshot content for " + testCase.name)
 
 			writerServer := NewTestServer(t, backend)
-			writerVolume, err := writerServer.GetVolume(volumeID)
-			if err != nil {
-				t.Fatalf("writerServer.GetVolume failed: %v", err)
-			}
+			writerVolume := mustCreateVolume(t, writerServer, volumeID)
 			if _, err := writerVolume.CreateFile(ctx, &pb.CreateFileRequest{ParentInode: 1, Name: "hello.txt", Mode: 0644, InitialContent: wantContent}); err != nil {
 				t.Fatalf("CreateFile failed: %v", err)
 			}
@@ -573,7 +567,7 @@ func TestVolumeLoad_SnapshotErrors(t *testing.T) {
 			backend.failList.Store(testCase.failList)
 			backend.failGet.Store(testCase.failGet)
 
-			_, err = readerServer.GetVolume(volumeID)
+			_, err := readerServer.GetVolume(volumeID)
 			if !errors.Is(err, objectstore.ErrUnavailable) {
 				t.Fatalf("expected GetVolume error wrapping ErrUnavailable, got: %v", err)
 			}
@@ -641,10 +635,7 @@ func TestCreateSnapshot_FailsWhenSyncUploadFails(t *testing.T) {
 	server := NewTestServer(t, backend, WithServerSyncCoalesceWindow(10*time.Minute))
 
 	volumeID := "test-vol-create-snapshot-sync-fail"
-	volume, err := server.GetVolume(volumeID)
-	if err != nil {
-		t.Fatalf("server.GetVolume failed: %v", err)
-	}
+	volume := mustCreateVolume(t, server, volumeID)
 
 	fileAttributes, err := volume.CreateFile(ctx, &pb.CreateFileRequest{
 		ParentInode: 1,

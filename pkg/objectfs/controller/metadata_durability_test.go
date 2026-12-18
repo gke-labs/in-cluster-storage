@@ -47,10 +47,7 @@ func newMetadataDurabilityTestServer(t *testing.T, stream *recordingStream, mode
 			t.Errorf("server.Close failed: %v", err)
 		}
 	})
-	volume, err := server.getOrCreateVolume(t.Context(), "test-vol")
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
+	volume := mustCreateVolume(t, server, "test-vol")
 	return server, volume
 }
 
@@ -263,6 +260,7 @@ func runBenchmarkCreateFile(b *testing.B, mode pb.MetadataDurability) {
 	})
 
 	volumeID := fmt.Sprintf("bench-files-%v", mode)
+	mustCreateVolume(b, server, volumeID)
 	b.ResetTimer()
 
 	for i := 0; i < b.N; i++ {

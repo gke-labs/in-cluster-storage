@@ -228,6 +228,7 @@ func TestReplayOperations(t *testing.T) {
 	ctx := t.Context()
 	server := controllertest.NewTestServer(nil)
 	volumeID := "test-replay-vol"
+	controllertest.MustCreateVolume(t, server, volumeID)
 
 	lis := bufconn.Listen(1024 * 1024)
 	grpcServer := grpc.NewServer()
@@ -650,6 +651,7 @@ func TestMaterialiseVolume(t *testing.T) {
 	ctx := t.Context()
 	server := controllertest.NewTestServer(nil)
 	volumeID := "test-mat-vol"
+	controllertest.MustCreateVolume(t, server, volumeID)
 
 	lis := bufconn.Listen(1024 * 1024)
 	grpcServer := grpc.NewServer()
@@ -798,6 +800,7 @@ func TestPublishExclusiveLocal_RecoversLeftoverUpper(t *testing.T) {
 	ctx := t.Context()
 	server := controllertest.NewTestServer(nil)
 	volumeID := "recover-leftover-vol"
+	controllertest.MustCreateVolume(t, server, volumeID)
 
 	lis := bufconn.Listen(1024 * 1024)
 	grpcServer := grpc.NewServer()
@@ -906,8 +909,9 @@ func newExclusiveLocalPublishRequest(volumeID, targetPath string) *csi.NodePubli
 // for a target that is already mounted returns success without replaying or deleting the upper layer.
 func TestPublishExclusiveLocal_DuplicatePublishIsNoOp(t *testing.T) {
 	ctx := t.Context()
-	driver := setupTestDriver(t)
+	driver, server := setupTestDriverWithServer(t)
 	volumeID := "dup-publish-vol"
+	controllertest.MustCreateVolume(t, server, volumeID)
 
 	baseDir := t.TempDir()
 	// In containerized environments where rootfs is overlayfs, mounting a tmpfs
@@ -992,8 +996,9 @@ func TestPublishExclusiveLocal_AlreadyMountedTargetIsNoOp(t *testing.T) {
 	}
 
 	ctx := t.Context()
-	driver := setupTestDriver(t)
+	driver, server := setupTestDriverWithServer(t)
 	volumeID := "already-mounted-vol"
+	controllertest.MustCreateVolume(t, server, volumeID)
 
 	volumeDir := filepath.Join(driver.cacheDir, volumeID)
 	upperDir := filepath.Join(volumeDir, "upper")
@@ -1079,6 +1084,7 @@ func TestPublishExclusiveLocal_FailsIfLeftoverUpperReplayFails(t *testing.T) {
 	lis := bufconn.Listen(1024 * 1024)
 	grpcServer := grpc.NewServer()
 	fakeServer := &failingReplayServer{Server: controllertest.NewTestServer(nil)}
+	controllertest.MustCreateVolume(t, fakeServer.Server, volumeID)
 	pb.RegisterObjectFSControllerServer(grpcServer, fakeServer)
 	go func() { _ = grpcServer.Serve(lis) }()
 	defer grpcServer.Stop()
@@ -1142,6 +1148,7 @@ func TestPublishExclusiveLocal_FailsIfCleanupAfterRecoveryFails(t *testing.T) {
 	ctx := t.Context()
 	server := controllertest.NewTestServer(nil)
 	volumeID := "recover-cleanup-fail-vol"
+	controllertest.MustCreateVolume(t, server, volumeID)
 
 	lis := bufconn.Listen(1024 * 1024)
 	grpcServer := grpc.NewServer()
@@ -1249,6 +1256,7 @@ func TestMaterialiseVolume_Resumable(t *testing.T) {
 	ctx := t.Context()
 	server := controllertest.NewTestServer(nil)
 	volumeID := "test-resume-vol"
+	controllertest.MustCreateVolume(t, server, volumeID)
 
 	lis := bufconn.Listen(1024 * 1024)
 	grpcServer := grpc.NewServer()
@@ -1322,6 +1330,7 @@ func TestPublishExclusiveLocal_HoldConflictReturnsAborted(t *testing.T) {
 	ctx := t.Context()
 	server := controllertest.NewTestServer(nil)
 	volumeID := "test-conflict-publish-vol"
+	controllertest.MustCreateVolume(t, server, volumeID)
 
 	lis := bufconn.Listen(1024 * 1024)
 	grpcServer := grpc.NewServer()
@@ -1394,6 +1403,7 @@ func TestUnpublishExclusiveLocal_ReleasesHoldAfterFinalCheckpoint(t *testing.T) 
 	ctx := t.Context()
 	server := controllertest.NewTestServer(nil)
 	volumeID := "test-unpublish-release-vol"
+	controllertest.MustCreateVolume(t, server, volumeID)
 
 	lis := bufconn.Listen(1024 * 1024)
 	grpcServer := grpc.NewServer()
@@ -1477,6 +1487,7 @@ func TestUnpublishExclusiveLocal_ReplayFailurePreservesHoldUntilRetrySucceeds(t 
 	ctx := t.Context()
 	server := controllertest.NewTestServer(nil)
 	volumeID := "test-unpublish-retry-hold-vol"
+	controllertest.MustCreateVolume(t, server, volumeID)
 
 	lis := bufconn.Listen(1024 * 1024)
 	grpcServer := grpc.NewServer()
@@ -1617,6 +1628,7 @@ func TestMaterialiseVolume_XAttrs(t *testing.T) {
 	server := controllertest.NewTestServer(nil)
 	defer func() { _ = server.Close() }()
 	volumeID := "test-mat-xattr-vol"
+	controllertest.MustCreateVolume(t, server, volumeID)
 
 	lis := bufconn.Listen(1024 * 1024)
 	grpcServer := grpc.NewServer()
@@ -1721,6 +1733,7 @@ func TestMaterialiseVolume_FailingSetXAttrReturnsError(t *testing.T) {
 	server := controllertest.NewTestServer(nil)
 	defer func() { _ = server.Close() }()
 	volumeID := "test-mat-fail-xattr-vol"
+	controllertest.MustCreateVolume(t, server, volumeID)
 
 	lis := bufconn.Listen(1024 * 1024)
 	grpcServer := grpc.NewServer()
@@ -1791,6 +1804,7 @@ func TestMaterialiseVolume_SpecialBits(t *testing.T) {
 	ctx := t.Context()
 	server := controllertest.NewTestServer(nil)
 	volumeID := "test-mat-special-bits-vol"
+	controllertest.MustCreateVolume(t, server, volumeID)
 
 	listener := bufconn.Listen(1024 * 1024)
 	grpcServer := grpc.NewServer()

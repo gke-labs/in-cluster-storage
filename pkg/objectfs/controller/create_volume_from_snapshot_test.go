@@ -36,6 +36,7 @@ func TestCreateVolumeFromSnapshot(t *testing.T) {
 	volumeB := "volume-b"
 	volumeC := "volume-c"
 
+	mustCreateVolume(t, server1, volumeA)
 	if _, err := testCreateFile(ctx, server1, volumeA, "/common.txt", 0644, []byte("shared data"), 0, 0); err != nil {
 		t.Fatalf("testCreateFile on volume A failed: %v", err)
 	}
@@ -46,6 +47,7 @@ func TestCreateVolumeFromSnapshot(t *testing.T) {
 	}
 	snapshotName := snapshotResponse.GetSnapshotName()
 
+	mustCreateVolume(t, server1, volumeC)
 	if _, err := testCreateFile(ctx, server1, volumeC, "/existing.txt", 0644, []byte("volume c existing data"), 0, 0); err != nil {
 		t.Fatalf("testCreateFile on volume C failed: %v", err)
 	}

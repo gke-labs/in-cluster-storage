@@ -44,10 +44,7 @@ func TestVolume_StatsTracking(t *testing.T) {
 	server := NewTestServer(t, storage)
 
 	volumeID := "test-stats-vol"
-	vol, err := server.getOrCreateVolume(t.Context(), volumeID)
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
+	vol := mustCreateVolume(t, server, volumeID)
 
 	st := vol.Stats()
 	if st.Stats.GetInodesDir() != 1 {
@@ -200,10 +197,7 @@ func TestVolume_InodeAllocatorNoReuseAcrossRestart(t *testing.T) {
 			WithServerWAL(walDir, bt.Target, walclient.Witness),
 			WithServerWALDialOptions(bt.DialOpts...),
 		)
-		vol1, err := server1.getOrCreateVolume(t.Context(), volumeID)
-		if err != nil {
-			t.Fatalf("getOrCreateVolume failed: %v", err)
-		}
+		vol1 := mustCreateVolume(t, server1, volumeID)
 
 		for i := 0; i < 5; i++ {
 			resp, err := server1.CreateFile(ctx, &pb.CreateFileRequest{
@@ -288,10 +282,7 @@ func TestVolume_InodeAllocatorRecomputeWhenStatsDeleted(t *testing.T) {
 			WithServerWAL(walDir, bt.Target, walclient.Witness),
 			WithServerWALDialOptions(bt.DialOpts...),
 		)
-		vol1, err := server1.getOrCreateVolume(t.Context(), volumeID)
-		if err != nil {
-			t.Fatalf("getOrCreateVolume failed: %v", err)
-		}
+		vol1 := mustCreateVolume(t, server1, volumeID)
 
 		for i := 0; i < 5; i++ {
 			resp, err := server1.CreateFile(ctx, &pb.CreateFileRequest{
@@ -405,10 +396,7 @@ func TestVolume_CrashWithUnappliedBacklogAndRecovery(t *testing.T) {
 			WithServerLocalStorageDir(filepath.Join(dir, "session1")),
 			WithServerMetadataApplierBatchSize(1000),
 		)
-		vol1, err := server1.getOrCreateVolume(t.Context(), volumeID)
-		if err != nil {
-			t.Fatalf("getOrCreateVolume failed: %v", err)
-		}
+		vol1 := mustCreateVolume(t, server1, volumeID)
 
 		if _, err := vol1.CreateSnapshot(ctx, ""); err != nil {
 			t.Fatalf("CreateSnapshot failed: %v", err)
@@ -494,13 +482,10 @@ func TestVolume_LiveStatsMatchesFullRecountAfterRecovery(t *testing.T) {
 			WithServerLocalStorageDir(session1Dir),
 			WithServerMetadataApplierBatchSize(1000),
 		)
-		vol1, err := server1.getOrCreateVolume(t.Context(), volumeID)
-		if err != nil {
-			t.Fatalf("getOrCreateVolume failed: %v", err)
-		}
+		vol1 := mustCreateVolume(t, server1, volumeID)
 
 		// 1. Create directory
-		_, err = server1.Mkdir(ctx, &pb.MkdirRequest{
+		_, err := server1.Mkdir(ctx, &pb.MkdirRequest{
 			VolumeId:    volumeID,
 			ParentInode: 1,
 			Name:        "subdir",
@@ -638,13 +623,10 @@ func TestVolume_DebugStatsCheckCatchesSkippedUpdate(t *testing.T) {
 	server := NewTestServer(t, storage, WithServerStatsCheck())
 	defer server.Close()
 
-	vol, err := server.getOrCreateVolume(t.Context(), "test-debug-check-vol")
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
+	vol := mustCreateVolume(t, server, "test-debug-check-vol")
 
 	// Create a file
-	_, err = server.CreateFile(ctx, &pb.CreateFileRequest{
+	_, err := server.CreateFile(ctx, &pb.CreateFileRequest{
 		VolumeId:    "test-debug-check-vol",
 		ParentInode: 1,
 		Name:        "file.txt",
@@ -921,10 +903,7 @@ func TestVolume_SequenceNumberContinuityAcrossRestart(t *testing.T) {
 			WithServerWAL(walDir, bt.Target, walclient.Witness),
 			WithServerWALDialOptions(bt.DialOpts...),
 		)
-		vol1, err := server1.getOrCreateVolume(t.Context(), volumeID)
-		if err != nil {
-			t.Fatalf("getOrCreateVolume session 1 failed: %v", err)
-		}
+		vol1 := mustCreateVolume(t, server1, volumeID)
 
 		for i := 0; i < 5; i++ {
 			resp, err := server1.CreateFile(ctx, &pb.CreateFileRequest{
@@ -1069,6 +1048,7 @@ func TestVolume_RecoverOrphanInodeStatsConsistency(t *testing.T) {
 	backend := inmemorystorage.New()
 	server := NewTestServer(t, backend)
 	volumeID := "test-orphan-stats-vol"
+	mustCreateVolume(t, server, volumeID)
 
 	// 1. Create file1 with an open handle, and file2.
 	if _, err := testCreateFile(ctx, server, volumeID, "/file1.txt", 0644, []byte("file 1 initial data"), 0, 0); err != nil {

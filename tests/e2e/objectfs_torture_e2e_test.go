@@ -966,6 +966,7 @@ func TestObjectFSTortureE2E(t *testing.T) {
 	h, node1, node2 := setupObjectFSTortureCluster(t, "objectfs-torture-e2e")
 
 	volumeID := "torture-shared-vol"
+	createVolumeViaAdminPod(t, h, volumeID)
 	pod1Name := "torture-worker-node1"
 	pod2Name := "torture-worker-node2"
 

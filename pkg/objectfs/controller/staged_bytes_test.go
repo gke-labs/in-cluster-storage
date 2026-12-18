@@ -42,6 +42,7 @@ func TestControllerStagedBytesAccounting(t *testing.T) {
 	}
 
 	volume1ID := "test-accounting-volume-1"
+	mustCreateVolume(t, server, volume1ID)
 	createResponse1, err := testCreateFile(ctx, server, volume1ID, "/file1.bin", 0644, nil, 0, 0)
 	if err != nil || createResponse1.GetError() != 0 {
 		t.Fatalf("CreateFile file 1 failed: %v", err)
@@ -65,6 +66,7 @@ func TestControllerStagedBytesAccounting(t *testing.T) {
 	}
 
 	volume2ID := "test-accounting-volume-2"
+	mustCreateVolume(t, server, volume2ID)
 	createResponse2, err := testCreateFile(ctx, server, volume2ID, "/file2.bin", 0644, nil, 0, 0)
 	if err != nil || createResponse2.GetError() != 0 {
 		t.Fatalf("CreateFile file 2 failed: %v", err)
@@ -198,12 +200,14 @@ func TestControllerStagedBytesAccounting_CloseVolumeWithInFlightSync(t *testing.
 	)
 
 	// Create files on volume 1 and volume 2.
+	mustCreateVolume(t, server, volume1ID)
 	createResp1, err := testCreateFile(ctx, server, volume1ID, "/file1.bin", 0644, nil, 0, 0)
 	if err != nil || createResp1.GetError() != 0 {
 		t.Fatalf("CreateFile vol1 failed: %v", err)
 	}
 	inode1 := createResp1.GetAttr().GetInode().GetIno()
 
+	mustCreateVolume(t, server, volume2ID)
 	createResp2, err := testCreateFile(ctx, server, volume2ID, "/file2.bin", 0644, nil, 0, 0)
 	if err != nil || createResp2.GetError() != 0 {
 		t.Fatalf("CreateFile vol2 failed: %v", err)

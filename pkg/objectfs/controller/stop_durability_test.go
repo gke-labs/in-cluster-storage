@@ -70,6 +70,7 @@ func setupStopDurabilityTest(t *testing.T, ctx context.Context, stream *stopTest
 			t.Errorf("server.Close failed: %v", err)
 		}
 	})
+	volume := mustCreateVolume(t, server, "test-stop-volume")
 	createResponse, err := server.CreateFile(ctx, &pb.CreateFileRequest{
 		VolumeId:    "test-stop-volume",
 		ParentInode: 1,
@@ -78,10 +79,6 @@ func setupStopDurabilityTest(t *testing.T, ctx context.Context, stream *stopTest
 	})
 	if err != nil || createResponse.GetError() != 0 {
 		t.Fatalf("CreateFile failed: %v", err)
-	}
-	volume, err := server.getOrCreateVolume(t.Context(), "test-stop-volume")
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}
 	return volume
 }

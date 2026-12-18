@@ -366,6 +366,7 @@ func TestControllerServiceOperations(t *testing.T) {
 	backend := NewMemoryBackend()
 	server := NewTestServer(t, backend)
 	volumeID := "test-vol-1"
+	mustCreateVolume(t, server, volumeID)
 
 	// 1. Root attribute
 	rootAttr, err := server.GetAttr(ctx, &pb.GetAttrRequest{
@@ -575,6 +576,7 @@ func TestServerRmdirAndUnlinkErrorCodes(t *testing.T) {
 	backend := NewMemoryBackend()
 	server := NewTestServer(t, backend)
 	volumeID := "test-error-codes-vol"
+	mustCreateVolume(t, server, volumeID)
 
 	// Create /parent/child.txt
 	mkdirResp, err := testMkdir(ctx, server, volumeID, "/parent", 0755, 0, 0)
@@ -644,6 +646,7 @@ func TestBackendPeriodicAndIncrementalFlush(t *testing.T) {
 	backend := NewMemoryBackend()
 	server := NewTestServer(t, backend)
 	volumeID := "test-flush-vol"
+	mustCreateVolume(t, server, volumeID)
 
 	// Create files
 	_, err := testCreateFile(ctx, server, volumeID, "/file1.txt", 0644, []byte("file 1 initial data"), 0, 0)
@@ -727,6 +730,7 @@ func TestPeriodicFlusherLifecycle(t *testing.T) {
 	backend := NewMemoryBackend()
 	server := NewTestServer(t, backend)
 	volumeID := "test-periodic-vol"
+	mustCreateVolume(t, server, volumeID)
 
 	server.StartPeriodicFlush(ctx, 10*time.Millisecond)
 
@@ -756,6 +760,7 @@ func TestConcurrentFlusherAndMutationsRace(t *testing.T) {
 	backend := NewMemoryBackend()
 	server := NewTestServer(t, backend)
 	volumeID := "test-flusher-race-vol"
+	mustCreateVolume(t, server, volumeID)
 
 	server.StartPeriodicFlush(ctx, 5*time.Millisecond)
 	defer server.StopPeriodicFlush()
@@ -773,6 +778,7 @@ func TestControllerPushNotifications(t *testing.T) {
 	ctx := t.Context()
 	server := NewTestServer(t, nil)
 	volumeID := "test-watch-vol"
+	mustCreateVolume(t, server, volumeID)
 
 	ch := server.broadcaster.Subscribe(volumeID)
 	defer server.broadcaster.Unsubscribe(volumeID, ch)
@@ -854,6 +860,7 @@ func TestConcurrentAttributeMutationAndReadRace(t *testing.T) {
 	ctx := t.Context()
 	server := NewTestServer(t, nil, WithServerMetadataApplierBatchSize(5))
 	volumeID := "test-race-vol"
+	mustCreateVolume(t, server, volumeID)
 
 	// Create test files
 	const numFiles = 6
@@ -1184,6 +1191,7 @@ func TestSnapshotCreationAndRecovery(t *testing.T) {
 	backend := NewMemoryBackend()
 	server := NewTestServer(t, backend)
 	volumeID := "test-snap-vol"
+	mustCreateVolume(t, server, volumeID)
 
 	// Create a nested directory hierarchy and files
 	_, err := testMkdir(ctx, server, volumeID, "/data", 0755, 0, 0)
@@ -1298,6 +1306,7 @@ func TestSnapshotRollback(t *testing.T) {
 	backend := NewMemoryBackend()
 	server := NewTestServer(t, backend)
 	volumeID := "test-rollback-vol"
+	mustCreateVolume(t, server, volumeID)
 
 	// State 1: create v1
 	_, err := testCreateFile(ctx, server, volumeID, "/doc.txt", 0644, []byte("version 1 data"), 0, 0)
@@ -1404,6 +1413,7 @@ func TestRestoreSnapshotErrors(t *testing.T) {
 	backend := NewMemoryBackend()
 	server := NewTestServer(t, backend)
 	volumeID := "test-restore-snapshot-errors"
+	mustCreateVolume(t, server, volumeID)
 
 	// Missing volume_id
 	if _, err := server.RestoreSnapshot(ctx, &pb.RestoreSnapshotRequest{
@@ -1453,12 +1463,9 @@ func TestVolumeRestoreSnapshotReturnsSnapshotInfo(t *testing.T) {
 	server := NewTestServer(t, backend)
 	volumeID := "test-volume-restore-info"
 
-	vol, err := server.getOrCreateVolume(t.Context(), volumeID)
-	if err != nil {
-		t.Fatalf("failed to create volume: %v", err)
-	}
+	vol := mustCreateVolume(t, server, volumeID)
 
-	_, err = testCreateFile(ctx, server, volumeID, "/file1.txt", 0644, []byte("data1"), 0, 0)
+	_, err := testCreateFile(ctx, server, volumeID, "/file1.txt", 0644, []byte("data1"), 0, 0)
 	if err != nil {
 		t.Fatalf("testCreateFile failed: %v", err)
 	}
@@ -1491,6 +1498,7 @@ func TestSnapshotRestoreDurableAcrossRestart(t *testing.T) {
 	backend := NewMemoryBackend()
 	server1 := NewTestServer(t, backend)
 	volumeID := "test-restore-durable-restart"
+	mustCreateVolume(t, server1, volumeID)
 
 	// create /doc.txt "version 1 data"; CreateSnapshot s1
 	_, err := testCreateFile(ctx, server1, volumeID, "/doc.txt", 0644, []byte("version 1 data"), 0, 0)
@@ -1552,6 +1560,7 @@ func TestSnapshotRestoreWriteThenRestart(t *testing.T) {
 	volumeID := "test-restore-write-restart"
 
 	server1 := NewTestServer(t, backend, WithServerWAL(walDir, "", walclient.Local))
+	mustCreateVolume(t, server1, volumeID)
 
 	// Create v1
 	_, err := testCreateFile(ctx, server1, volumeID, "/doc.txt", 0644, []byte("version 1 data"), 0, 0)
@@ -1644,6 +1653,7 @@ func TestSnapshotRestoreRebuildFromLog(t *testing.T) {
 	volumeID := "test-restore-rebuild-log"
 
 	server1 := NewTestServer(t, backend, WithServerWAL(walDir, "", walclient.Local))
+	mustCreateVolume(t, server1, volumeID)
 
 	// 1. Create file & snapshot s1
 	_, err := testCreateFile(ctx, server1, volumeID, "/file1.txt", 0644, []byte("file 1 initial"), 0, 0)
@@ -1764,10 +1774,7 @@ func TestVolume_RebuildIndexTargetlessWALStream(t *testing.T) {
 	)
 	defer server.Close()
 
-	vol, err := server.getOrCreateVolume(t.Context(), volumeID)
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
+	vol := mustCreateVolume(t, server, volumeID)
 
 	// 1. Create initial files and publish snapshot
 	for i := 0; i < 3; i++ {
@@ -1828,6 +1835,7 @@ func TestSnapshotRestoreInodeMonotonicity(t *testing.T) {
 	volumeID := "test-restore-inode-monotonic"
 
 	server1 := NewTestServer(t, backend, WithServerWAL(walDir, "", walclient.Local))
+	mustCreateVolume(t, server1, volumeID)
 
 	// 1. Create file 1 and take snapshot s1
 	f1Attr, err := testCreateFile(ctx, server1, volumeID, "/file1.txt", 0644, []byte("f1"), 0, 0)
@@ -2064,6 +2072,7 @@ func TestControllerListBlobsAndGetBlob(t *testing.T) {
 	backend := NewMemoryBackend()
 	server := NewTestServer(t, backend)
 	volumeID := "test-blob-vol"
+	mustCreateVolume(t, server, volumeID)
 
 	content1 := bytes.Repeat([]byte("blob data content number 1 "), 300)
 	content2 := bytes.Repeat([]byte("blob data content number 2 - slightly longer test blob "), 200)
@@ -2181,6 +2190,7 @@ func TestListVolumes(t *testing.T) {
 	// 2. Create files in 3 volumes
 	volNames := []string{"vol-c", "vol-a", "vol-b"}
 	for _, v := range volNames {
+		mustCreateVolume(t, server, v)
 		_, err := testCreateFile(ctx, server, v, "/hello.txt", 0644, []byte("content for "+v), 0, 0)
 		if err != nil {
 			t.Fatalf("CreateFile for %s failed: %v", v, err)
@@ -2244,6 +2254,8 @@ func TestListVolumesExcludesDeleted(t *testing.T) {
 	if _, err := backend.PutObject(ctx, "", volumeInfoObjectKey("vol-c"), blob.NewByteStreamFromBytes([]byte(`{}`))); err != nil {
 		t.Fatalf("PutObject volumeinfo.json failed: %v", err)
 	}
+	mustCreateVolume(t, server, "vol-a")
+	mustCreateVolume(t, server, "vol-b")
 	for _, volumeID := range []string{"vol-a", "vol-b", "vol-c"} {
 		if _, err := testCreateFile(ctx, server, volumeID, "/hello.txt", 0644, []byte("data"), 0, 0); err != nil {
 			t.Fatalf("CreateFile for %s failed: %v", volumeID, err)
@@ -2452,6 +2464,7 @@ func TestSnapshotsServicePagination(t *testing.T) {
 	}
 
 	volumeID := "test-snap-pag"
+	mustCreateVolume(t, server, volumeID)
 
 	// 2. Create snapshot 1
 	_, err := testCreateFile(ctx, server, volumeID, "/file1.txt", 0644, []byte("snap 1 content"), 0, 0)
@@ -2584,6 +2597,7 @@ func TestDeleteSnapshotRules(t *testing.T) {
 	}
 
 	volumeID := "test-delete-snapshot-vol"
+	mustCreateVolume(t, server, volumeID)
 	snapshotName1 := createTestSnapshot(t, ctx, server, volumeID, "/file1.txt", "snapshot 1 data")
 
 	// 2. Non-existent snapshot on known volume succeeds idempotently
@@ -2684,6 +2698,7 @@ func TestDeleteSnapshotReplayDependencyRule(t *testing.T) {
 	volumeID := "test-delete-replay-dependency-vol"
 
 	server1 := NewTestServer(t, backend, WithServerWAL(walDir, "", walclient.Local))
+	mustCreateVolume(t, server1, volumeID)
 	snapshotName1 := createTestSnapshot(t, ctx, server1, volumeID, "/base.txt", "initial content")
 	time.Sleep(10 * time.Millisecond)
 	snapshotName2 := createTestSnapshot(t, ctx, server1, volumeID, "/file2.txt", "second content")
@@ -2791,6 +2806,7 @@ func TestStreamsChangeLogLogging(t *testing.T) {
 	defer func() { _ = server.Close() }()
 
 	volumeID := "wal-vol-test"
+	mustCreateVolume(t, server, volumeID)
 
 	// 1. Mkdir should append a mutation record
 	mkdirResp, err := testMkdir(ctx, server, volumeID, "/testdir", 0755, 0, 0)
@@ -2879,6 +2895,7 @@ func TestStreamsCrashRecoveryReplay(t *testing.T) {
 
 	// Step 1: Initialize server 1 and perform initial changes
 	server1 := NewTestServer(t, backend, WithServerWAL(walDir, "", walclient.Local))
+	mustCreateVolume(t, server1, volumeID)
 	_, err := testMkdir(ctx, server1, volumeID, "/base", 0755, 0, 0)
 	if err != nil {
 		t.Fatalf("server1 Mkdir failed: %v", err)
@@ -2969,6 +2986,7 @@ func TestStreamsDurabilityModes(t *testing.T) {
 	defer func() { _ = server.Close() }()
 
 	ctx := t.Context()
+	mustCreateVolume(t, server, volumeID)
 
 	// 1. Mkdir with default durability (Witness)
 	_, err := testMkdir(ctx, server, volumeID, "/witness_dir", 0755, 0, 0)
@@ -3226,6 +3244,7 @@ func TestTargetlessWALDurabilityLocalOnly(t *testing.T) {
 	defer func() { _ = server.Close() }()
 
 	volumeID := "test-vol-targetless-wal"
+	mustCreateVolume(t, server, volumeID)
 
 	// Create file should succeed under default Local durability
 	createResp, err := testCreateFile(ctx, server, volumeID, "/test.txt", 0644, []byte("initial"), 0, 0)
@@ -3357,6 +3376,7 @@ func TestStreamsDurabilityConcurrency(t *testing.T) {
 	defer func() { _ = server.Close() }()
 
 	volumeID := "test-concurrency-vol"
+	mustCreateVolume(t, server, volumeID)
 
 	// 1. Concurrently start CreateFile which blocks on fakeStream.Wait
 	type createResult struct {
@@ -3451,6 +3471,7 @@ func TestStreamsDurabilityConcurrency(t *testing.T) {
 	defer func() { _ = server2.Close() }()
 
 	vol2 := "test-wait-fail-vol"
+	mustCreateVolume(t, server2, vol2)
 	writeCtx, cancelWrite := context.WithCancel(ctx)
 
 	type createFailResult struct {
@@ -3506,6 +3527,7 @@ func TestStreamsDurabilityConcurrencyAllMutations(t *testing.T) {
 	defer func() { _ = server.Close() }()
 
 	volumeID := "test-all-mutations-vol"
+	mustCreateVolume(t, server, volumeID)
 
 	// Helper to run a mutation while checking that concurrent reads succeed
 	runMutationTest := func(name string, mutate func(), checkReads func()) {
@@ -3768,6 +3790,7 @@ func TestStableInodeNumbersAcrossSnapshots(t *testing.T) {
 	backend := NewMemoryBackend()
 	server := NewTestServer(t, backend)
 	volumeID := "stable-ino-vol"
+	mustCreateVolume(t, server, volumeID)
 
 	// 1. Create a directory /dir1 and file /file1.txt and /dir1/file2.txt
 	_, err := testMkdir(ctx, server, volumeID, "/dir1", 0755, 0, 0)
@@ -3887,6 +3910,7 @@ func TestSDSStepReplayScratch(t *testing.T) {
 		WithServerWAL(walDir, bt.Target, walclient.Witness),
 		WithServerWALDialOptions(bt.DialOpts...),
 	)
+	mustCreateVolume(t, server, volumeID)
 
 	// 1. Create hierarchy of directories and files
 	_, err := testMkdir(ctx, server, volumeID, "/docs", 0755, 0, 0)
@@ -4035,6 +4059,7 @@ func TestSDSCatOnObjectFSStream(t *testing.T) {
 	volumeID := "sds-cat-vol"
 
 	server := NewTestServer(t, backend, WithServerWAL(walDir, "", walclient.Local))
+	mustCreateVolume(t, server, volumeID)
 
 	// Perform changes that register Inode, DirEntry, Content
 	_, err := testMkdir(ctx, server, volumeID, "/cats", 0755, 0, 0)
@@ -4112,6 +4137,7 @@ func TestTruncateUpwardAndSparseRead(t *testing.T) {
 	backend := NewMemoryBackend()
 	server := NewTestServer(t, backend)
 	volumeID := "test-vol-truncate"
+	mustCreateVolume(t, server, volumeID)
 
 	// Create a file with small initial content
 	_, err := testCreateFile(ctx, server, volumeID, "/sparse.bin", 0644, []byte("hello world"), 0, 0)
@@ -4157,6 +4183,7 @@ func TestLargeFileBlobFirstAndSparseWrite(t *testing.T) {
 	server := NewTestServer(t, backend)
 	volumeID := "large-vol"
 	defer server.Close()
+	mustCreateVolume(t, server, volumeID)
 
 	// 1. Create a 1 GiB sparse file with writes at offset 0, 512 MiB, and 1 GiB - 64 KiB
 	targetSize := int64(1 * 1024 * 1024 * 1024) // 1 GiB
@@ -4242,6 +4269,7 @@ func TestWriteThenTruncateAndUnlinkOrdering(t *testing.T) {
 	server := NewTestServer(t, backend)
 	volumeID := "order-vol"
 	defer server.Close()
+	mustCreateVolume(t, server, volumeID)
 
 	// 1. Write then immediately Truncate
 	createResp, err := testCreateFile(ctx, server, volumeID, "/truncate-test.bin", 0644, nil, 0, 0)
@@ -4309,6 +4337,7 @@ func TestTinyFileInlineLogging(t *testing.T) {
 	server := NewTestServer(t, backend)
 	volumeID := "tiny-vol"
 	defer server.Close()
+	mustCreateVolume(t, server, volumeID)
 
 	tinyData := []byte("tiny inline content < 4KB")
 	createResp, err := testCreateFile(ctx, server, volumeID, "/tiny.txt", 0644, tinyData, 0, 0)
@@ -4339,6 +4368,7 @@ func TestHugeSparseTruncateAndUnlink(t *testing.T) {
 	server := NewTestServer(t, backend)
 	volumeID := "huge-vol"
 	defer server.Close()
+	mustCreateVolume(t, server, volumeID)
 
 	// Create file
 	createResp, err := testCreateFile(ctx, server, volumeID, "/huge.bin", 0644, []byte("initial chunk data"), 0, 0)
@@ -4399,6 +4429,7 @@ func TestSetAttrAndMetadataTimestamps(t *testing.T) {
 	backend := NewMemoryBackend()
 	server := NewTestServer(t, backend)
 	volumeID := "test-setattr-ts-vol"
+	mustCreateVolume(t, server, volumeID)
 
 	// Create a test file
 	t0 := time.Now().Add(-1 * time.Hour)
@@ -4478,6 +4509,7 @@ func TestSetgidInheritance(t *testing.T) {
 	backend := NewMemoryBackend()
 	server := NewTestServer(t, backend)
 	volumeID := "test-setgid-vol"
+	mustCreateVolume(t, server, volumeID)
 
 	// Create parent directory with setgid bit (02770) and GID 3000
 	parentMode := uint32(0770 | syscall.S_ISGID)
@@ -4526,6 +4558,7 @@ func TestTarExtractionPreservation(t *testing.T) {
 	backend := NewMemoryBackend()
 	server := NewTestServer(t, backend)
 	volumeID := "test-tar-extract-vol"
+	mustCreateVolume(t, server, volumeID)
 
 	// Create an in-memory tar archive with various modes, owners, timestamps
 	var tarBuf bytes.Buffer
@@ -4680,6 +4713,7 @@ func TestSnapshotRestartRecoveryFromSnapshotPlusStream(t *testing.T) {
 
 	// 1. Initial server instance
 	server1 := NewTestServer(t, backend, WithServerWAL(walDir, "", walclient.Local))
+	mustCreateVolume(t, server1, volumeID)
 
 	_, err := testMkdir(ctx, server1, volumeID, "/base", 0755, 0, 0)
 	if err != nil {
@@ -4787,6 +4821,7 @@ func TestSnapshotSafePositionAndS3Watermark(t *testing.T) {
 
 	server := NewTestServer(t, backend, WithServerWAL(clientDir, target, walclient.Permanent))
 	defer func() { _ = server.Close() }()
+	mustCreateVolume(t, server, volumeID)
 
 	// 1. Create file with Permanent durability
 	_, err := testCreateFile(ctx, server, volumeID, "/safe_test.txt", 0644, []byte("safe watermark test content"), 0, 0)
@@ -4830,6 +4865,7 @@ func TestNameLengthLimit(t *testing.T) {
 	backend := NewMemoryBackend()
 	server := NewTestServer(t, backend)
 	volumeID := "vol-name-limit"
+	mustCreateVolume(t, server, volumeID)
 
 	validNames := map[string]string{
 		"ascii_255":   strings.Repeat("a", 255),
@@ -5050,6 +5086,7 @@ func TestControllerMknodSpecialFiles(t *testing.T) {
 	backend := NewMemoryBackend()
 	server := NewTestServer(t, backend)
 	volumeID := "test-mknod-vol"
+	mustCreateVolume(t, server, volumeID)
 
 	// Create a FIFO
 	fifoResp, err := server.CreateFile(ctx, &pb.CreateFileRequest{
@@ -5185,6 +5222,7 @@ func TestServerMetadataDirPersistenceAcrossRestart(t *testing.T) {
 		WithServerWAL(walDir, "", walclient.Local),
 		WithServerMetadataDir(metadataDir),
 	)
+	mustCreateVolume(t, server1, volumeID)
 
 	createResp, err := testCreateFile(ctx, server1, volumeID, "/persist.txt", 0644, []byte("hello persistent disk"), 0, 0)
 	if err != nil || createResp.GetError() != 0 {
@@ -5319,6 +5357,7 @@ func TestAuthoritativeRecoveryOnNewNodeWithoutSnapshot(t *testing.T) {
 		WithServerMetadataDir(metaDir1),
 		WithServerMetadataIndex("sqlite"),
 	)
+	mustCreateVolume(t, server1, volumeID)
 
 	// Write N files on Server 1 without publishing any snapshot
 	for i := 1; i <= N; i++ {
@@ -5448,6 +5487,7 @@ func TestAuthoritativeRecoveryIgnoresStaleNodeSegments(t *testing.T) {
 		WithServerMetadataDir(node2MetaDir),
 		WithServerMetadataIndex("sqlite"),
 	)
+	mustCreateVolume(t, server2, volumeID)
 	cfResp, err := testCreateFile(ctx, server2, volumeID, "/authoritative_file.txt", 0644, []byte("authoritative-data"), 0, 0)
 	if err != nil || cfResp.GetError() != 0 {
 		t.Fatalf("Server 2 CreateFile failed: %v (code %d)", err, cfResp.GetError())
@@ -5752,6 +5792,7 @@ func TestServerEIOOnError(t *testing.T) {
 	backend := newChunkFaultBackend(rawBackend)
 	server := NewTestServer(t, backend)
 	volumeID := "test-server-eio-vol"
+	mustCreateVolume(t, server, volumeID)
 
 	// Create chunked file via server across 2 flushes
 	chunkSize := 64 * 1024
@@ -5846,6 +5887,7 @@ func TestTruncateZeroThenGrowReadsZeros(t *testing.T) {
 	backend := NewMemoryBackend()
 	server := NewTestServer(t, backend)
 	volumeID := "test-trunc-zero-grow"
+	mustCreateVolume(t, server, volumeID)
 
 	createResp, err := testCreateFile(ctx, server, volumeID, "/f", 0644, nil, 0, 0)
 	if err != nil || createResp.GetError() != 0 {
@@ -5890,6 +5932,7 @@ func TestInlineToChunkedTransitionUploadsChunk0OnRestart(t *testing.T) {
 	volumeID := "test-inline-chunk-restart"
 
 	server1 := NewTestServer(t, backend, WithServerWAL(walDir, "", walclient.Local))
+	mustCreateVolume(t, server1, volumeID)
 	inlineData := []byte("hello-inline-world")
 	createResp, err := testCreateFile(ctx, server1, volumeID, "/file.txt", 0644, inlineData, 0, 0)
 	if err != nil || createResp.GetError() != 0 {
@@ -5949,6 +5992,7 @@ func TestGetManifest(t *testing.T) {
 	ctx := t.Context()
 	server := NewTestServer(t, nil)
 	volumeID := "test-manifest-vol"
+	mustCreateVolume(t, server, volumeID)
 
 	// 1. Create small inline file
 	contentSmall := []byte("small file inline data")
@@ -6023,6 +6067,7 @@ func TestPunchHoleWholeChunks(t *testing.T) {
 	backend := NewMemoryBackend()
 	server := NewTestServer(t, backend, WithServerMutationCheck())
 	volumeID := "test-punch-whole-ctrl"
+	mustCreateVolume(t, server, volumeID)
 
 	chunkSize := 64 * 1024
 	totalSize := 3 * chunkSize
@@ -6105,6 +6150,7 @@ func TestPunchHolePartialEdgesAndGrowSize(t *testing.T) {
 	backend := NewMemoryBackend()
 	server := NewTestServer(t, backend, WithServerMutationCheck())
 	volumeID := "test-punch-edges-ctrl"
+	mustCreateVolume(t, server, volumeID)
 
 	content := make([]byte, 150*1024)
 	for i := range content {
@@ -6184,6 +6230,7 @@ func TestPunchHoleStagedChunks(t *testing.T) {
 	backend := NewMemoryBackend()
 	server := NewTestServer(t, backend, WithServerMutationCheck())
 	volumeID := "test-punch-staged"
+	mustCreateVolume(t, server, volumeID)
 
 	chunkSize := 64 * 1024
 	content := make([]byte, 2*chunkSize)
@@ -6240,6 +6287,7 @@ func TestPunchHoleChunkBoundaryCases(t *testing.T) {
 	backend := NewMemoryBackend()
 	server := NewTestServer(t, backend, WithServerMutationCheck())
 	volumeID := "test-punch-boundary-ctrl"
+	mustCreateVolume(t, server, volumeID)
 
 	// Case 1: file size 128 KiB, punch [0, 10 KiB) (keep_size)
 	// Chunk 0 starts at 0, punch ends at 10 KiB within chunk 0.
@@ -6362,6 +6410,7 @@ func TestPunchHoleStagedWriteKeepsSize(t *testing.T) {
 	backend := NewMemoryBackend()
 	server := NewTestServer(t, backend, WithServerMutationCheck())
 	volumeID := "test-punch-staged-size"
+	mustCreateVolume(t, server, volumeID)
 
 	chunkSize := 64 * 1024
 	content := bytes.Repeat([]byte("S"), chunkSize)
@@ -6420,6 +6469,7 @@ func TestControllerCheckpointRPC(t *testing.T) {
 	backend := NewMemoryBackend()
 	server := NewTestServer(t, backend)
 	volumeID := "test-checkpoint-rpc-vol"
+	mustCreateVolume(t, server, volumeID)
 
 	// 1. Empty volume_id returns error
 	if _, err := server.Checkpoint(ctx, &pb.CheckpointRequest{}); err == nil {
@@ -6606,6 +6656,8 @@ func TestControllerWALStreamDegraded(t *testing.T) {
 		}
 	})
 	defer closeAll()
+	mustCreateVolume(t, server, vol1ID)
+	mustCreateVolume(t, server, vol2ID)
 
 	// Populate initial file and directory objects on vol1 while healthy so mutating RPCs reach the stream
 	initFile, err := server.CreateFile(ctx, &pb.CreateFileRequest{
@@ -6986,6 +7038,8 @@ func TestSharedWALBufferConnectionAcrossVolumes(t *testing.T) {
 	ctx := t.Context()
 
 	// Open two volumes on the controller and perform mutations.
+	mustCreateVolume(t, server, "vol-1")
+	mustCreateVolume(t, server, "vol-2")
 	_, err := testMkdir(ctx, server, "vol-1", "/dir1", 0755, 0, 0)
 	if err != nil {
 		t.Fatalf("vol-1 mkdir failed: %v", err)
@@ -7290,6 +7344,8 @@ func TestControllerRepairVolume(t *testing.T) {
 		WithServerWAL(walDir, walTarget, walclient.Witness),
 	)
 	defer server.Close()
+	mustCreateVolume(t, server, vol1ID)
+	mustCreateVolume(t, server, vol2ID)
 
 	// 1. Initialize data on both volumes using shared walDir
 	init1, err := server.CreateFile(ctx, &pb.CreateFileRequest{
@@ -7491,6 +7547,7 @@ func TestControllerRestartDivergenceRecovery(t *testing.T) {
 	storageB := NewMemoryBackend()
 	nodeBDir := t.TempDir()
 	serverB := NewTestServer(t, storageB, WithServerWAL(nodeBDir, walTarget, walclient.Permanent))
+	mustCreateVolume(t, serverB, volumeID)
 	initB, err := serverB.CreateFile(ctx, &pb.CreateFileRequest{
 		VolumeId:       volumeID,
 		ParentInode:    1,
@@ -7514,6 +7571,7 @@ func TestControllerRestartDivergenceRecovery(t *testing.T) {
 
 	// 2. Server 1 writes local records in local mode (not replicated to buffer), producing divergent records ahead of buffer
 	server1 := NewTestServer(t, storage, WithServerWAL(walDir, "", walclient.Local))
+	mustCreateVolume(t, server1, volumeID)
 	for i := 1; i <= 3; i++ {
 		initResp, err := server1.CreateFile(ctx, &pb.CreateFileRequest{
 			VolumeId:       volumeID,
@@ -7643,6 +7701,7 @@ func TestControllerXAttrOperations(t *testing.T) {
 	defer server.Close()
 
 	volumeID := "test-xattr-vol"
+	mustCreateVolume(t, server, volumeID)
 
 	// 1. Basic Set, Get, List, Remove, xattr_count, and ctime update
 	createResp, err := testCreateFile(ctx, server, volumeID, "/file.txt", 0644, []byte("xattr test file"), 0, 0)
@@ -7941,6 +8000,7 @@ func TestControllerXAttrPersistenceAcrossRestart(t *testing.T) {
 		WithServerWAL(walDir, "", walclient.Local),
 		WithServerMetadataDir(metadataDir),
 	)
+	mustCreateVolume(t, server1, volumeID)
 
 	createResp, err := testCreateFile(ctx, server1, volumeID, "/durable.txt", 0644, []byte("durable content"), 0, 0)
 	if err != nil || createResp.GetError() != 0 {
@@ -8063,6 +8123,7 @@ func TestDeleteVolume_RPCAndCSI(t *testing.T) {
 		t.Fatalf("PutObject seed volumeinfo.json failed: %v", err)
 	}
 	server1 := newServer(t)
+	mustCreateVolume(t, server1, "vol-delete-rpc")
 	if _, err := testCreateFile(ctx, server1, "vol-delete-rpc", "/data.txt", 0644, []byte("payload"), 0, 0); err != nil {
 		t.Fatalf("testCreateFile failed: %v", err)
 	}
@@ -8072,6 +8133,7 @@ func TestDeleteVolume_RPCAndCSI(t *testing.T) {
 	if err := server1.FlushAll(ctx); err != nil {
 		t.Fatalf("FlushAll failed: %v", err)
 	}
+	mustCreateVolume(t, server1, "vol-unflushed")
 	if _, err := testCreateFile(ctx, server1, "vol-unflushed", "/wal-only.txt", 0644, []byte("buffered"), 0, 0); err != nil {
 		t.Fatalf("testCreateFile unflushed failed: %v", err)
 	}
@@ -8185,10 +8247,7 @@ func TestDeleteVolume_ConcurrentSettingsWriteLeavesDeleted(t *testing.T) {
 	server := NewTestServer(t, NewMemoryBackend())
 	for i := range 10 {
 		volumeID := fmt.Sprintf("vol-delete-race-%d", i)
-		volume, err := server.getOrCreateVolume(ctx, volumeID)
-		if err != nil {
-			t.Fatalf("getOrCreateVolume(%s): %v", volumeID, err)
-		}
+		volume := mustCreateVolume(t, server, volumeID)
 		start := make(chan struct{})
 		var wg sync.WaitGroup
 		var deleteErr, persistErr error
@@ -8223,7 +8282,7 @@ func TestCreateFileNoHandle_UnlinkDeletesInode(t *testing.T) {
 		{name: "reg", mode: syscall.S_IFREG | 0644},
 	}
 
-	volume := mustGetVolume(t, server, volumeID)
+	volume := mustCreateVolume(t, server, volumeID)
 	for _, testCase := range cases {
 		request := &pb.CreateFileRequest{
 			VolumeId:    volumeID,

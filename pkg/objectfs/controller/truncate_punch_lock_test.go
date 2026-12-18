@@ -58,10 +58,7 @@ func setupEvictedLockTestFile(t *testing.T, volumeID string, size int) (*Server,
 			t.Errorf("server.Close failed: %v", err)
 		}
 	})
-	volume, err := server.getOrCreateVolume(ctx, volumeID)
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
+	volume := mustCreateVolume(t, server, volumeID)
 	createFile := func(path string) uint64 {
 		response, err := testCreateFile(ctx, server, volumeID, path, 0644, nil, 0, 0)
 		if err != nil || response.GetError() != 0 {

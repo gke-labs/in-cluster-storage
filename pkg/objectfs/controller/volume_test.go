@@ -672,13 +672,11 @@ func TestRename_DirectoryMovedColdVolume_LookupDotDotReturnsNewParent(t *testing
 
 func TestVolumeSettings_ConfiguredAndEffective(t *testing.T) {
 	ctx := t.Context()
-	volume, err := NewTestServer(t, NewMemoryBackend(),
+	server := NewTestServer(t, NewMemoryBackend(),
 		WithServerDurability(walclient.Witness),
 		WithServerMetadataDurability(pb.MetadataDurability_BARRIER),
-	).getOrCreateVolume(ctx, "vol-settings-test")
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
+	)
+	volume := mustCreateVolume(t, server, "vol-settings-test")
 
 	// Before explicit configuration, configured is zero/unspecified while effective resolves defaults.
 	if mode := volume.StoredConsistencyMode(); mode != pb.ConsistencyMode_CONSISTENCY_MODE_UNSPECIFIED {
@@ -751,10 +749,8 @@ func TestVolumeSettings_MakeWaitFn_UnspecifiedOrUnknownFails(t *testing.T) {
 
 func TestVolumeSettings_ConcurrentFsyncAndSettingsMutation_NoRace(t *testing.T) {
 	ctx := t.Context()
-	volume, err := NewTestServer(t, NewMemoryBackend()).getOrCreateVolume(ctx, "vol-race-test")
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
+	server := NewTestServer(t, NewMemoryBackend())
+	volume := mustCreateVolume(t, server, "vol-race-test")
 
 	var wg sync.WaitGroup
 	stop := make(chan struct{})

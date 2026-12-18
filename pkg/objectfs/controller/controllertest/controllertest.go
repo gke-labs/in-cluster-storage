@@ -19,12 +19,23 @@ package controllertest
 import (
 	"context"
 	"os"
+	"testing"
 
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer/buffertest"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
 	"k8s.io/klog/v2"
 )
+
+// MustCreateVolume explicitly creates volumeID on server and fails the test on error.
+func MustCreateVolume(t testing.TB, server *controller.Server, volumeID string) *controller.Volume {
+	t.Helper()
+	volume, err := server.CreateVolume(t.Context(), volumeID)
+	if err != nil {
+		t.Fatalf("CreateVolume(%q) failed: %v", volumeID, err)
+	}
+	return volume
+}
 
 // NewTestServer constructs a controller.Server backed by an in-process WAL buffer over bufconn,
 // skipping per-record WAL fsync.

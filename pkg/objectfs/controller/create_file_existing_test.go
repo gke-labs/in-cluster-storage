@@ -28,6 +28,7 @@ func setupExistingRegularFile(t *testing.T, volumeID string) (*Server, *Volume, 
 	t.Helper()
 	ctx := t.Context()
 	server := NewTestServer(t, NewMemoryBackend())
+	volume := mustCreateVolume(t, server, volumeID)
 
 	created, err := server.CreateFile(ctx, &pb.CreateFileRequest{
 		VolumeId:    volumeID,
@@ -56,7 +57,7 @@ func setupExistingRegularFile(t *testing.T, volumeID string) (*Server, *Volume, 
 	if err != nil || synced.GetError() != 0 {
 		t.Fatalf("Fsync: err=%v errno=%d", err, synced.GetError())
 	}
-	return server, mustGetVolume(t, server, volumeID), ino, payload
+	return server, volume, ino, payload
 }
 
 func TestCreateFile_ExistingRegularFile_Plain(t *testing.T) {

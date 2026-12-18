@@ -40,14 +40,8 @@ func TestPackCacheEviction_TwoVolumes_LeastRecentlyReadFirst(t *testing.T) {
 	clock := &testClock{now: time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)}
 	server := NewTestServer(t, newRecordingBackend(NewMemoryBackend()), WithServerClock(clock))
 
-	volume1, err := server.getOrCreateVolume(t.Context(), "test-evict-two-vol-1")
-	if err != nil {
-		t.Fatalf("getOrCreateVolume volume 1 failed: %v", err)
-	}
-	volume2, err := server.getOrCreateVolume(t.Context(), "test-evict-two-vol-2")
-	if err != nil {
-		t.Fatalf("getOrCreateVolume volume 2 failed: %v", err)
-	}
+	volume1 := mustCreateVolume(t, server, "test-evict-two-vol-1")
+	volume2 := mustCreateVolume(t, server, "test-evict-two-vol-2")
 
 	inodeID1 := createAndUploadPack(t, server, volume1, "/file1.bin", 0, 1)
 
@@ -103,10 +97,7 @@ func TestPackCacheEviction_LowerPackIDBreaksTies(t *testing.T) {
 	clock := &testClock{now: time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)}
 	server := NewTestServer(t, newRecordingBackend(NewMemoryBackend()), WithServerClock(clock))
 
-	volume, err := server.getOrCreateVolume(t.Context(), "test-evict-pack-id-tie")
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
+	volume := mustCreateVolume(t, server, "test-evict-pack-id-tie")
 
 	// Upload two packs at the same clock time with no reads. Both have identical upload/lastRead timestamps.
 	_ = createAndUploadPack(t, server, volume, "/file1.bin", 0, 1)
@@ -143,10 +134,7 @@ func TestPackCacheEviction_StopsAtTargetAndLeavesRest(t *testing.T) {
 	clock := &testClock{now: time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)}
 	server := NewTestServer(t, newRecordingBackend(NewMemoryBackend()), WithServerClock(clock))
 
-	volume, err := server.getOrCreateVolume(t.Context(), "test-evict-stop-at-target")
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
+	volume := mustCreateVolume(t, server, "test-evict-stop-at-target")
 
 	_ = createAndUploadPack(t, server, volume, "/file1.bin", 0, 1)
 	clock.Advance(10 * time.Minute)
@@ -190,10 +178,7 @@ func TestPackCacheEviction_LiveReferencesAndNotUploadedNeverEvicted(t *testing.T
 	clock := &testClock{now: time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)}
 	server := NewTestServer(t, newRecordingBackend(NewMemoryBackend()), WithServerClock(clock))
 
-	volume, err := server.getOrCreateVolume(t.Context(), "test-evict-live-ref")
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
+	volume := mustCreateVolume(t, server, "test-evict-live-ref")
 
 	_ = createAndUploadPack(t, server, volume, "/file1.bin", 0, 1)
 
@@ -257,10 +242,7 @@ func TestPackCacheEviction_TargetZeroEvictsNothing(t *testing.T) {
 	clock := &testClock{now: time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)}
 	server := NewTestServer(t, newRecordingBackend(NewMemoryBackend()), WithServerClock(clock))
 
-	volume, err := server.getOrCreateVolume(t.Context(), "test-evict-target-zero")
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
+	volume := mustCreateVolume(t, server, "test-evict-target-zero")
 
 	_ = createAndUploadPack(t, server, volume, "/file1.bin", 0, 1)
 
@@ -292,10 +274,7 @@ func TestPackCacheEviction_TargetZeroEvictsNothing(t *testing.T) {
 func TestPackCacheEviction_CloseAndShutdownDoNotDeadlockWithPendingWake(t *testing.T) {
 	t.Run("Close", func(t *testing.T) {
 		server := NewTestServer(t, NewMemoryBackend())
-		volume, err := server.getOrCreateVolume(t.Context(), "test-deadlock-close-vol")
-		if err != nil {
-			t.Fatalf("getOrCreateVolume failed: %v", err)
-		}
+		volume := mustCreateVolume(t, server, "test-deadlock-close-vol")
 		_ = createAndUploadPack(t, server, volume, "/file1.bin", 0, 1)
 		_ = createAndUploadPack(t, server, volume, "/file2.bin", 1000000, 2)
 		volume.stagingMu.Lock()
@@ -339,10 +318,7 @@ func TestPackCacheEviction_CloseAndShutdownDoNotDeadlockWithPendingWake(t *testi
 
 	t.Run("Shutdown", func(t *testing.T) {
 		server := NewTestServer(t, NewMemoryBackend())
-		volume, err := server.getOrCreateVolume(t.Context(), "test-deadlock-shutdown-vol")
-		if err != nil {
-			t.Fatalf("getOrCreateVolume failed: %v", err)
-		}
+		volume := mustCreateVolume(t, server, "test-deadlock-shutdown-vol")
 		_ = createAndUploadPack(t, server, volume, "/file1.bin", 0, 1)
 		_ = createAndUploadPack(t, server, volume, "/file2.bin", 1000000, 2)
 		volume.stagingMu.Lock()
@@ -391,10 +367,7 @@ func TestPackCacheEviction_CloseAndShutdownDoNotDeadlockWithPendingWake(t *testi
 func TestPackCacheEviction_RealWriteFsync_EndsAtOrUnderTarget(t *testing.T) {
 	server := NewTestServer(t, newRecordingBackend(NewMemoryBackend()), WithServerLocalPackCacheTargetBytes(1))
 
-	volume, err := server.getOrCreateVolume(t.Context(), "test-evict-real-write-vol")
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
+	volume := mustCreateVolume(t, server, "test-evict-real-write-vol")
 
 	ctx := t.Context()
 	createResponse, err := testCreateFile(ctx, server, volume.volumeID, "/real.bin", 0644, nil, 0, 0)
@@ -447,14 +420,8 @@ func TestPackCacheEviction_TwoVolumes_RealWriteFsync(t *testing.T) {
 	spans := watchSpans(t)
 	server := NewTestServer(t, NewMemoryBackend(), WithServerLocalPackCacheTargetBytes(targetBytes))
 
-	volume1, err := server.getOrCreateVolume(t.Context(), "test-evict-real-two-vol-1")
-	if err != nil {
-		t.Fatalf("getOrCreateVolume volume 1 failed: %v", err)
-	}
-	volume2, err := server.getOrCreateVolume(t.Context(), "test-evict-real-two-vol-2")
-	if err != nil {
-		t.Fatalf("getOrCreateVolume volume 2 failed: %v", err)
-	}
+	volume1 := mustCreateVolume(t, server, "test-evict-real-two-vol-1")
+	volume2 := mustCreateVolume(t, server, "test-evict-real-two-vol-2")
 
 	ctx := t.Context()
 
@@ -561,10 +528,7 @@ func TestPackCacheEviction_RecheckBeforeDelete_PackGainsLiveReferenceOrDeleted(t
 		clock := &testClock{now: time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)}
 		server := NewTestServer(t, newRecordingBackend(NewMemoryBackend()), WithServerClock(clock))
 
-		volume, err := server.getOrCreateVolume(t.Context(), "test-evict-recheck-ref")
-		if err != nil {
-			t.Fatalf("getOrCreateVolume failed: %v", err)
-		}
+		volume := mustCreateVolume(t, server, "test-evict-recheck-ref")
 
 		_ = createAndUploadPack(t, server, volume, "/file.bin", 0, 1)
 
@@ -608,10 +572,7 @@ func TestPackCacheEviction_RecheckBeforeDelete_PackGainsLiveReferenceOrDeleted(t
 		clock := &testClock{now: time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)}
 		server := NewTestServer(t, newRecordingBackend(NewMemoryBackend()), WithServerClock(clock))
 
-		volume, err := server.getOrCreateVolume(t.Context(), "test-evict-recheck-del")
-		if err != nil {
-			t.Fatalf("getOrCreateVolume failed: %v", err)
-		}
+		volume := mustCreateVolume(t, server, "test-evict-recheck-del")
 
 		_ = createAndUploadPack(t, server, volume, "/file.bin", 0, 1)
 
@@ -657,10 +618,7 @@ func TestPackCacheEviction_NoInlineEviction_AllPacksRetainedWhenTargetZero(t *te
 		}
 	}()
 
-	volume, err := server.getOrCreateVolume(t.Context(), "test-no-inline-evict")
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
+	volume := mustCreateVolume(t, server, "test-no-inline-evict")
 
 	// Write and upload pack 1 to determine pack size on disk.
 	_ = createAndUploadPack(t, server, volume, "/file1.bin", 0, 1)

@@ -32,6 +32,16 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
 
+// mustCreateVolume explicitly creates volumeID on server and fails the test on error.
+func mustCreateVolume(t testing.TB, server *Server, volumeID string) *Volume {
+	t.Helper()
+	volume, err := server.CreateVolume(t.Context(), volumeID)
+	if err != nil {
+		t.Fatalf("CreateVolume(%q) failed: %v", volumeID, err)
+	}
+	return volume
+}
+
 // NewTestServer constructs a Server configured for testing with an in-process WAL buffer over bufconn,
 // skipping per-record WAL fsync.
 // The production controller binary uses NewServer, which always retains per-record fsync.
@@ -117,6 +127,7 @@ func TestNewTestServer_CleanupClosesWALClientStreams(t *testing.T) {
 		ctx := t.Context()
 		backend := NewMemoryBackend()
 		server := NewTestServer(t, backend)
+		mustCreateVolume(t, server, "test-leak-vol")
 		response, err := server.CreateFile(ctx, &pb.CreateFileRequest{
 			VolumeId:    "test-leak-vol",
 			ParentInode: 1,

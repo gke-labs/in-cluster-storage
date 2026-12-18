@@ -93,9 +93,7 @@ func TestServer_Close_ClosesVolumesConcurrently(t *testing.T) {
 
 	for i := range volumeCount {
 		volumeID := fmt.Sprintf("volume-%d", i)
-		if _, err := server.GetVolume(volumeID); err != nil {
-			t.Fatalf("GetVolume(%s) failed: %v", volumeID, err)
-		}
+		mustCreateVolume(t, server, volumeID)
 	}
 
 	start := time.Now()
@@ -179,6 +177,7 @@ func startWriterLockHarness(t *testing.T, volumeID string, data []byte) *writerL
 		data:       data,
 	}
 	h.server1 = h.startServer(WithServerWALClient(h.killClient))
+	mustCreateVolume(t, h.server1, volumeID)
 
 	createResp, err := testCreateFile(ctx, h.server1, volumeID, "/hello.txt", 0644, data, 0, 0)
 	if err != nil || createResp.GetError() != 0 {

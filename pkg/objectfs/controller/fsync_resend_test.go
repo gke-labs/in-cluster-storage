@@ -54,7 +54,7 @@ func (b *unavailablePutBackend) PutObject(ctx context.Context, volumeID, key str
 	return b.ObjectStorageBackend.PutObject(ctx, volumeID, key, stream)
 }
 
-func startResendTest(t *testing.T) (*unavailablePutBackend, pb.ObjectFSControllerClient) {
+func startResendTest(t *testing.T) (*Server, *unavailablePutBackend, pb.ObjectFSControllerClient) {
 	t.Helper()
 
 	backend := &unavailablePutBackend{
@@ -94,7 +94,7 @@ func startResendTest(t *testing.T) (*unavailablePutBackend, pb.ObjectFSControlle
 		}
 	})
 
-	return backend, pb.NewObjectFSControllerClient(connection)
+	return server, backend, pb.NewObjectFSControllerClient(connection)
 }
 
 func stageTestFile(t *testing.T, ctx context.Context, client pb.ObjectFSControllerClient, volumeID, name string, payload []byte) uint64 {
@@ -117,8 +117,9 @@ func TestFsync_ResendsWhileObjectStoreUnavailable(t *testing.T) {
 
 	t.Run("PausesDuringOutageAndRecovers", func(t *testing.T) {
 		ctx := t.Context()
-		backend, client := startResendTest(t)
+		server, backend, client := startResendTest(t)
 		volumeID := "test-fsync-resend-recover"
+		mustCreateVolume(t, server, volumeID)
 		inodeID := stageTestFile(t, ctx, client, volumeID, "data.bin", payload)
 
 		backend.unavailable.Store(true)
@@ -176,8 +177,9 @@ func TestFsync_ResendsWhileObjectStoreUnavailable(t *testing.T) {
 
 	t.Run("WithoutRetryReturnsResendStatus", func(t *testing.T) {
 		ctx := t.Context()
-		backend, client := startResendTest(t)
+		server, backend, client := startResendTest(t)
 		volumeID := "test-fsync-resend-raw"
+		mustCreateVolume(t, server, volumeID)
 		inodeID := stageTestFile(t, ctx, client, volumeID, "raw.bin", payload)
 
 		backend.unavailable.Store(true)
@@ -196,8 +198,9 @@ func TestFsync_ResendsWhileObjectStoreUnavailable(t *testing.T) {
 
 	t.Run("ReturnsAtDeadlineWhenOutagePersists", func(t *testing.T) {
 		ctx := t.Context()
-		backend, client := startResendTest(t)
+		server, backend, client := startResendTest(t)
 		volumeID := "test-fsync-resend-deadline"
+		mustCreateVolume(t, server, volumeID)
 		inodeID := stageTestFile(t, ctx, client, volumeID, "deadline.bin", payload)
 
 		backend.unavailable.Store(true)

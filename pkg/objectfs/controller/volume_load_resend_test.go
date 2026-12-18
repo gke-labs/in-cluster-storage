@@ -34,6 +34,7 @@ func TestVolumeLoad_ResendsWhenObjectStoreUnavailable(t *testing.T) {
 	wantContent := []byte("snapshot content across outage")
 
 	writerServer := NewTestServer(t, backend)
+	mustCreateVolume(t, writerServer, volumeID)
 	created, err := writerServer.CreateFile(ctx, &pb.CreateFileRequest{
 		VolumeId:       volumeID,
 		ParentInode:    1,

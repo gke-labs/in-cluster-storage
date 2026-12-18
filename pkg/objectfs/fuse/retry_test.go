@@ -32,6 +32,7 @@ import (
 	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller/controllertest"
 	"github.com/hanwen/go-fuse/v2/fuse"
 	"google.golang.org/grpc"
@@ -43,6 +44,7 @@ import (
 
 type retryFaultControllerServer struct {
 	pb.ObjectFSControllerServer
+	Server *controller.Server
 
 	mu                sync.Mutex
 	remainingFailures map[string]int
@@ -52,9 +54,10 @@ type retryFaultControllerServer struct {
 	mkdirRequestIDs   [][]byte
 }
 
-func newRetryFaultControllerServer(delegate pb.ObjectFSControllerServer) *retryFaultControllerServer {
+func newRetryFaultControllerServer(delegate *controller.Server) *retryFaultControllerServer {
 	return &retryFaultControllerServer{
 		ObjectFSControllerServer: delegate,
+		Server:                   delegate,
 		remainingFailures:        make(map[string]int),
 		alwaysFail:               make(map[string]bool),
 		attempts:                 make(map[string]int),
@@ -172,6 +175,7 @@ func startRetryFaultController(t *testing.T) (pb.ObjectFSControllerClient, *retr
 func TestFUSERetry_MkdirSucceedsAfterUnavailable(t *testing.T) {
 	client, wrapper := startRetryFaultController(t)
 	volumeID := "vol-retry-mkdir"
+	controllertest.MustCreateVolume(t, wrapper.Server, volumeID)
 	objectFS := NewObjectFS(client, volumeID, pb.WriteMode_FSYNC, NewNodeCache(1024*1024))
 
 	wrapper.setFailFirst("Mkdir", 1)
@@ -217,6 +221,7 @@ func TestFUSERetry_MkdirSucceedsAfterUnavailable(t *testing.T) {
 func TestFUSERetry_ReadSucceedsAfterUnavailable(t *testing.T) {
 	client, wrapper := startRetryFaultController(t)
 	volumeID := "vol-retry-read"
+	controllertest.MustCreateVolume(t, wrapper.Server, volumeID)
 	cache := NewNodeCache(1024 * 1024)
 	objectFS := NewObjectFS(client, volumeID, pb.WriteMode_FSYNC, cache)
 
@@ -271,6 +276,7 @@ func TestFUSERetry_ReadSucceedsAfterUnavailable(t *testing.T) {
 func TestFUSERetry_FsyncSucceedsAfterUnavailable(t *testing.T) {
 	client, wrapper := startRetryFaultController(t)
 	volumeID := "vol-retry-fsync"
+	controllertest.MustCreateVolume(t, wrapper.Server, volumeID)
 	cache := NewNodeCache(1024 * 1024)
 	objectFS := NewObjectFS(client, volumeID, pb.WriteMode_FSYNC, cache)
 
@@ -318,6 +324,7 @@ func TestFUSERetry_FsyncSucceedsAfterUnavailable(t *testing.T) {
 
 func TestFUSERetry_FsyncDirSucceedsAfterUnavailable(t *testing.T) {
 	client, wrapper := startRetryFaultController(t)
+	controllertest.MustCreateVolume(t, wrapper.Server, "vol-retry-fsyncdir")
 	objectFS := NewObjectFS(client, "vol-retry-fsyncdir", pb.WriteMode_FSYNC, NewNodeCache(1024*1024))
 
 	wrapper.setFailFirst("Fsync", 1)
@@ -334,6 +341,7 @@ func TestFUSERetry_FsyncDirSucceedsAfterUnavailable(t *testing.T) {
 func TestFUSERetry_DeadlineReturnsEIOOnPersistentUnavailable(t *testing.T) {
 	client, wrapper := startRetryFaultController(t)
 	volumeID := "vol-retry-deadline"
+	controllertest.MustCreateVolume(t, wrapper.Server, volumeID)
 	deadline := 150 * time.Millisecond
 	objectFS := NewObjectFSWithTimeout(client, volumeID, pb.WriteMode_FSYNC, NewNodeCache(1024*1024), deadline)
 

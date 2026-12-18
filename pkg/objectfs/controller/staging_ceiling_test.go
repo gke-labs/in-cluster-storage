@@ -103,6 +103,7 @@ func setupStagedCeilingServer(t *testing.T, ceilingBytes int64) (*Server, string
 	server := NewTestServer(t, backend, WithServerMaxLocalStagingBytes(ceilingBytes))
 
 	volume1ID := "test-ceiling-vol1"
+	mustCreateVolume(t, server, volume1ID)
 	inode1 := createTestInode(ctx, t, server, volume1ID, "/file1.bin")
 
 	writeResponse1, err := server.WriteFile(ctx, &pb.WriteFileRequest{
@@ -147,11 +148,8 @@ func startAsyncWrite(ctx context.Context, server *Server, volumeID string, inode
 // Requires no locks held.
 func setupTestVolume(ctx context.Context, t *testing.T, server *Server, volumeID string, dataBytes int64, hook func()) *Volume {
 	t.Helper()
+	volume := mustCreateVolume(t, server, volumeID)
 	inode := createTestInode(ctx, t, server, volumeID, "/file.bin")
-	volume, getError := server.getOrCreateVolume(t.Context(), volumeID)
-	if getError != nil {
-		t.Fatalf("getOrCreateVolume %s failed: %v", volumeID, getError)
-	}
 	if hook != nil {
 		volume.setSyncTriggerHook(hook)
 	}
@@ -218,6 +216,7 @@ func TestStagingCeiling_BlocksThenProceeds(t *testing.T) {
 	}
 
 	volume2ID := "test-ceiling-vol2"
+	mustCreateVolume(t, server, volume2ID)
 	inode2 := createTestInode(ctx, t, server, volume2ID, "/file2.bin")
 
 	writeResponseChannel, errorChannel := startAsyncWrite(ctx, server, volume2ID, inode2, make([]byte, 10*1024))
@@ -256,6 +255,7 @@ func TestStagingCeiling_TimeoutReturnsENOSPC(t *testing.T) {
 	defer unblock()
 
 	volume2ID := "test-timeout-vol2"
+	mustCreateVolume(t, server, volume2ID)
 	inode2 := createTestInode(ctx, t, server, volume2ID, "/file2.bin")
 
 	timeout := 800 * time.Millisecond
@@ -312,6 +312,7 @@ func TestStagingCeiling_NeverFitsRefusesImmediately(t *testing.T) {
 	server := NewTestServer(t, backend, WithServerMaxLocalStagingBytes(ceilingBytes))
 
 	volumeID := "test-never-fits-vol"
+	mustCreateVolume(t, server, volumeID)
 	inodeID := createTestInode(ctx, t, server, volumeID, "/large.bin")
 
 	startTime := time.Now()
@@ -345,6 +346,7 @@ func TestStagingCeiling_CancellationReturnsContextError(t *testing.T) {
 	defer unblock()
 
 	volume2ID := "test-cancel-vol2"
+	mustCreateVolume(t, server, volume2ID)
 	inode2 := createTestInode(ctx, t, server, volume2ID, "/file2.bin")
 
 	cancelContext, cancelFunc := context.WithCancel(ctx)
@@ -381,6 +383,7 @@ func TestStagingCeiling_Stats(t *testing.T) {
 	ceilingBytes := int64(16 * 1024 * 1024 * 1024)
 	server := NewTestServer(t, backend, WithServerMaxLocalStagingBytes(ceilingBytes))
 
+	mustCreateVolume(t, server, "test-stats-vol")
 	_ = createTestInode(ctx, t, server, "test-stats-vol", "/file.bin")
 
 	stats := server.Stats()
@@ -429,6 +432,7 @@ func TestStagingCeiling_SyncsLargestStagedVolumesFirst(t *testing.T) {
 
 	// Volume for the waiting write that will hit the ceiling.
 	waiterVolumeID := "test-vol-d-waiter"
+	mustCreateVolume(t, server, waiterVolumeID)
 	waiterInode := createTestInode(ctx, t, server, waiterVolumeID, "/waiter.bin")
 
 	writeResponseChannel, errorChannel := startAsyncWrite(ctx, server, waiterVolumeID, waiterInode, make([]byte, 10*1024))
@@ -457,11 +461,8 @@ func TestStagingCeiling_ZeroLengthWriteDoesNotStage(t *testing.T) {
 	ctx := t.Context()
 	server := NewTestServer(t, NewMemoryBackend())
 	volumeID := "test-zero-len-vol"
+	volume := mustCreateVolume(t, server, volumeID)
 	inode := createTestInode(ctx, t, server, volumeID, "/empty.bin")
-	volume, err := server.getOrCreateVolume(t.Context(), volumeID)
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
 
 	for _, offset := range []int64{0, 100} {
 		writeResponse, err := server.WriteFile(ctx, &pb.WriteFileRequest{
@@ -671,25 +672,27 @@ type firstPutFailsBackend struct {
 }
 
 func (b *firstPutFailsBackend) PutObject(ctx context.Context, volumeID, key string, stream blob.ByteStream) (blob.ObjectVersion, error) {
-	var shouldFail bool
-	b.failedOnce.Do(func() {
-		shouldFail = true
-	})
-	if shouldFail {
-		if b.gateEntered != nil {
-			select {
-			case b.gateEntered <- struct{}{}:
-			default:
+	if strings.HasSuffix(key, ".pack") || strings.Contains(key, "blobs/") {
+		var shouldFail bool
+		b.failedOnce.Do(func() {
+			shouldFail = true
+		})
+		if shouldFail {
+			if b.gateEntered != nil {
+				select {
+				case b.gateEntered <- struct{}{}:
+				default:
+				}
 			}
-		}
-		if b.gateRelease != nil {
-			select {
-			case <-b.gateRelease:
-			case <-ctx.Done():
-				return blob.ObjectVersion{}, ctx.Err()
+			if b.gateRelease != nil {
+				select {
+				case <-b.gateRelease:
+				case <-ctx.Done():
+					return blob.ObjectVersion{}, ctx.Err()
+				}
 			}
+			return blob.ObjectVersion{}, errors.New("injected backend upload error")
 		}
-		return blob.ObjectVersion{}, errors.New("injected backend upload error")
 	}
 	return b.recordingBackend.PutObject(ctx, volumeID, key, stream)
 }
@@ -1320,6 +1323,7 @@ func TestStagingCeiling_FailingBackendDoesNotReTriggerUploadsOnWake(t *testing.T
 	// The writer enters serverDiskLimits.wait, initiates pass 1 which triggers syncs on volume 1 and volume 2,
 	// and blocks on spaceAvailable.
 	waiterVolumeID := "test-fail-retry-vol3"
+	mustCreateVolume(t, server, waiterVolumeID)
 	waiterInode := createTestInode(ctx, t, server, waiterVolumeID, "/waiter.bin")
 	writeResponseChannel, errorChannel := startAsyncWrite(ctx, server, waiterVolumeID, waiterInode, make([]byte, 5*1024*1024))
 

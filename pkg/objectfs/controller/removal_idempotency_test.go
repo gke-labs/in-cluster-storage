@@ -55,6 +55,7 @@ func TestRemovalIdempotency_UnlinkAndRmdir(t *testing.T) {
 	}
 
 	server1 := newController()
+	mustCreateVolume(t, server1, volumeID)
 	for _, name := range []string{"a", "b", "c"} {
 		if created, err := server1.CreateFile(ctx, &pb.CreateFileRequest{VolumeId: volumeID, ParentInode: 1, Name: name, Mode: 0644}); err != nil || created.GetError() != 0 {
 			t.Fatalf("CreateFile %s: err=%v errno=%d", name, err, created.GetError())

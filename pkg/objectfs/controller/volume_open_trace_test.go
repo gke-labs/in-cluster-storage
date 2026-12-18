@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectstore/inmemorystorage"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer/buffertest"
@@ -60,6 +61,7 @@ func TestVolumeOpenTracing(t *testing.T) {
 	})
 
 	const volumeID = "test-open-trace-volume"
+	mustCreateVolume(t, server, volumeID)
 	if _, err := server.GetAttr(ctx, &pb.GetAttrRequest{VolumeId: volumeID, Inode: 1}); err != nil {
 		t.Fatalf("first GetAttr failed: %v", err)
 	}
@@ -112,6 +114,9 @@ func TestVolumeOpenTracing(t *testing.T) {
 	// Failure path: backend failure records error status once on objectfs.volume.open.
 	exporter.Reset()
 	const failedVolumeID = "test-open-fail-volume"
+	if _, err := backend.PutObject(ctx, "", volumeInfoObjectKey(failedVolumeID), blob.NewByteStreamFromBytes([]byte("{}"))); err != nil {
+		t.Fatalf("PutObject(%s) failed: %v", failedVolumeID, err)
+	}
 	backend.failList.Store(true)
 	t.Cleanup(func() { backend.failList.Store(false) })
 	if _, err := server.GetAttr(ctx, &pb.GetAttrRequest{VolumeId: failedVolumeID, Inode: 1}); err == nil {

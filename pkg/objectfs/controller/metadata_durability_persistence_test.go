@@ -104,19 +104,13 @@ func TestMetadataDurability_SurvivesControllerRestart(t *testing.T) {
 	firstServer := environment.newServer(t, pb.MetadataDurability_BARRIER)
 
 	volumeWithStoredMode := "volume-persisted-mode"
-	storedVolume, err := firstServer.getOrCreateVolume(t.Context(), volumeWithStoredMode)
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed for %s: %v", volumeWithStoredMode, err)
-	}
+	storedVolume := mustCreateVolume(t, firstServer, volumeWithStoredMode)
 	if err := storedVolume.PersistMetadataDurability(ctx, pb.MetadataDurability_OPERATION); err != nil {
 		t.Fatalf("PersistMetadataDurability failed: %v", err)
 	}
 
 	volumeWithDefaultMode := "volume-default-mode"
-	defaultVolume, err := firstServer.getOrCreateVolume(t.Context(), volumeWithDefaultMode)
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed for %s: %v", volumeWithDefaultMode, err)
-	}
+	defaultVolume := mustCreateVolume(t, firstServer, volumeWithDefaultMode)
 	if defaultVolume.MetadataDurability() != pb.MetadataDurability_BARRIER {
 		t.Fatalf("default volume durability expected BARRIER, got %v", defaultVolume.MetadataDurability())
 	}
@@ -172,10 +166,7 @@ func TestMetadataDurability_PreExistingFieldsSurviveReadModifyWrite(t *testing.T
 	}()
 
 	volumeID := "volume-pre-existing-fields"
-	volume, err := server.getOrCreateVolume(t.Context(), volumeID)
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
+	volume := mustCreateVolume(t, server, volumeID)
 
 	// Seed volumeinfo.json with pre-existing field Retention=42.
 	if _, err := environment.backend.PutObject(ctx, "", volumeInfoObjectKey(volumeID),

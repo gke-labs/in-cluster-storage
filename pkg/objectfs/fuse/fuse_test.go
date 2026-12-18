@@ -52,10 +52,13 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-func createTestClient(t *testing.T) (pb.ObjectFSControllerClient, func()) {
+func createTestClient(t *testing.T, volumeIDs ...string) (pb.ObjectFSControllerClient, func()) {
 	lis := bufconn.Listen(1024 * 1024)
 	grpcServer := grpc.NewServer()
 	server := controllertest.NewTestServer(nil)
+	for _, volumeID := range volumeIDs {
+		controllertest.MustCreateVolume(t, server, volumeID)
+	}
 	pb.RegisterObjectFSControllerServer(grpcServer, server)
 
 	go func() {
@@ -82,7 +85,7 @@ func createTestClient(t *testing.T) (pb.ObjectFSControllerClient, func()) {
 }
 
 func TestRawFileSystemOperations(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "vol-1")
 	defer cleanup()
 
 	cache := NewNodeCache(1024 * 1024)
@@ -229,7 +232,7 @@ func TestRawFileSystemOperations(t *testing.T) {
 }
 
 func TestFUSERmdirAndUnlinkErrors(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "vol-errors")
 	defer cleanup()
 
 	cache := NewNodeCache(1024 * 1024)
@@ -310,7 +313,7 @@ func TestGrpcErrorToStatus(t *testing.T) {
 }
 
 func TestLocalWriteBufferingAndSync(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "vol-buffering")
 	defer cleanup()
 
 	cache := NewNodeCache(1024 * 1024)
@@ -394,7 +397,7 @@ func TestLocalWriteBufferingAndSync(t *testing.T) {
 }
 
 func TestFUSEAttributesOwnerAndNlink(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "vol-attrs")
 	defer cleanup()
 
 	const callerUID = 553677
@@ -564,6 +567,7 @@ func TestFUSEStableInodesAcrossSnapshots(t *testing.T) {
 
 	client := pb.NewObjectFSControllerClient(conn)
 	volumeID := "fuse-stable-ino-vol"
+	controllertest.MustCreateVolume(t, server, volumeID)
 
 	cache := NewNodeCache(1024 * 1024)
 	rawFS := NewObjectFS(client, volumeID, pb.WriteMode_FSYNC, cache)
@@ -654,7 +658,7 @@ func TestFUSEStableInodesAcrossSnapshots(t *testing.T) {
 }
 
 func TestRenameDescendantOpenHandleAndDirtyFlush(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "vol-rename-bug")
 	defer cleanup()
 
 	volumeID := "vol-rename-bug"
@@ -747,7 +751,7 @@ func TestRenameDescendantOpenHandleAndDirtyFlush(t *testing.T) {
 }
 
 func TestDotAndDotDotLookup(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "vol-dot-dot")
 	defer cleanup()
 
 	volumeID := "vol-dot-dot"
@@ -828,7 +832,7 @@ func TestDotAndDotDotLookup(t *testing.T) {
 }
 
 func TestDeepPathLookupEfficiency(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "vol-deep-path")
 	defer cleanup()
 
 	volumeID := "vol-deep-path"
@@ -874,7 +878,7 @@ func TestDeepPathLookupEfficiency(t *testing.T) {
 }
 
 func TestFUSENameLengthLimit(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "vol-name-limit")
 	defer cleanup()
 
 	volumeID := "vol-name-limit"
@@ -1028,6 +1032,7 @@ func TestFUSESetAttrAllFields(t *testing.T) {
 
 	client := pb.NewObjectFSControllerClient(conn)
 	volumeID := "test-setattr-fields-vol"
+	controllertest.MustCreateVolume(t, server, volumeID)
 	cache := NewNodeCache(16 * 1024 * 1024)
 	rawFS := NewObjectFS(client, volumeID, pb.WriteMode_FSYNC, cache)
 
@@ -1112,7 +1117,7 @@ func TestFUSESetAttrAllFields(t *testing.T) {
 }
 
 func TestFUSESymlinkAndLinkOperations(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "test-fuse-symlinks")
 	defer cleanup()
 
 	volumeID := "test-fuse-symlinks"
@@ -1215,7 +1220,7 @@ func TestFUSESymlinkAndLinkOperations(t *testing.T) {
 }
 
 func TestFUSEMknodSpecialFiles(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "fuse-mknod-vol")
 	defer cleanup()
 
 	volumeID := "fuse-mknod-vol"
@@ -1297,7 +1302,7 @@ func TestFUSEMknodSpecialFiles(t *testing.T) {
 }
 
 func TestFUSEMknodUnlinkDeletesInode(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "fuse-mknod-unlink-vol")
 	defer cleanup()
 
 	rawFS := NewObjectFS(client, "fuse-mknod-unlink-vol", pb.WriteMode_FSYNC, NewNodeCache(1024*1024))
@@ -1337,7 +1342,7 @@ func TestFUSEMknodUnlinkDeletesInode(t *testing.T) {
 }
 
 func TestFUSETruncateAndUnalignedWriteWithCacheInvalidation(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "vol-trunc-test")
 	defer cleanup()
 
 	cache := NewNodeCache(1024 * 1024)
@@ -1432,7 +1437,7 @@ func TestFUSETruncateAndUnalignedWriteWithCacheInvalidation(t *testing.T) {
 }
 
 func TestFUSEUnflushedHoleAndDirtyWriteRead(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "vol-unflushed-test")
 	defer cleanup()
 
 	cache := NewNodeCache(1024 * 1024)
@@ -1527,7 +1532,7 @@ func TestFUSEUnflushedHoleAndDirtyWriteRead(t *testing.T) {
 }
 
 func TestDirectoryLinkCountsAndDotDotOnRename(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "vol-dir-nlink-rename")
 	defer cleanup()
 
 	volumeID := "vol-dir-nlink-rename"
@@ -1600,7 +1605,7 @@ func TestDirectoryLinkCountsAndDotDotOnRename(t *testing.T) {
 }
 
 func TestRenameOntoNonEmptyDirectoryAndMultiplyHardlinked(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "vol-rename-edge-cases")
 	defer cleanup()
 
 	volumeID := "vol-rename-edge-cases"
@@ -1646,7 +1651,7 @@ func TestRenameOntoNonEmptyDirectoryAndMultiplyHardlinked(t *testing.T) {
 }
 
 func TestOpenUnlinkedFileSemantics(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "vol-open-unlinked")
 	defer cleanup()
 
 	volumeID := "vol-open-unlinked"
@@ -1704,7 +1709,7 @@ func TestOpenUnlinkedFileSemantics(t *testing.T) {
 }
 
 func TestMultipleOpenHandlesAndRelease(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "vol-multi-open-handles")
 	defer cleanup()
 
 	volumeID := "vol-multi-open-handles"
@@ -1856,7 +1861,7 @@ func TestFillAttrOutFromEmbeddedInode(t *testing.T) {
 }
 
 func TestObjectFS_StatFs(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "test-statfs-volume")
 	defer cleanup()
 
 	volumeID := "test-statfs-volume"
@@ -1960,7 +1965,7 @@ func (c *faultStatsClient) GetVolumeStats(ctx context.Context, in *pb.GetVolumeS
 }
 
 func TestObjectFS_StatFs_RPCFailure(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "test-statfs-fail")
 	defer cleanup()
 
 	volumeID := "test-statfs-fail"
@@ -2010,7 +2015,7 @@ func (c *countingStatsClient) GetVolumeStats(ctx context.Context, in *pb.GetVolu
 }
 
 func TestObjectFS_StatFs_Cache(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "test-statfs-cache")
 	defer cleanup()
 
 	volumeID := "test-statfs-cache"
@@ -2095,6 +2100,7 @@ func TestObjectFSWaitForReadyAndRecovery(t *testing.T) {
 	// Now start serving the controller on the listener
 	grpcServer := grpc.NewServer()
 	ctrlServer := controllertest.NewTestServer(nil)
+	controllertest.MustCreateVolume(t, ctrlServer, "vol-wait-ready")
 	pb.RegisterObjectFSControllerServer(grpcServer, ctrlServer)
 	go func() {
 		_ = grpcServer.Serve(lis)
@@ -2156,6 +2162,8 @@ func TestStartWatcherReconnectResync(t *testing.T) {
 	lis := bufconn.Listen(1024 * 1024)
 	grpcServer := grpc.NewServer()
 	ctrlServer := controllertest.NewTestServer(nil)
+	volumeID := "vol-watcher-test"
+	controllertest.MustCreateVolume(t, ctrlServer, volumeID)
 	pb.RegisterObjectFSControllerServer(grpcServer, ctrlServer)
 	go func() { _ = grpcServer.Serve(lis) }()
 
@@ -2172,7 +2180,6 @@ func TestStartWatcherReconnectResync(t *testing.T) {
 	defer conn.Close()
 
 	client := pb.NewObjectFSControllerClient(conn)
-	volumeID := "vol-watcher-test"
 	cache := NewNodeCache(1024 * 1024)
 
 	// Populate clean entry in cache
@@ -2197,6 +2204,7 @@ func TestStartWatcherReconnectResync(t *testing.T) {
 	lis2 := bufconn.Listen(1024 * 1024)
 	grpcServer2 := grpc.NewServer()
 	ctrlServer2 := controllertest.NewTestServer(nil)
+	controllertest.MustCreateVolume(t, ctrlServer2, volumeID)
 	pb.RegisterObjectFSControllerServer(grpcServer2, ctrlServer2)
 	go func() { _ = grpcServer2.Serve(lis2) }()
 	defer grpcServer2.Stop()
@@ -2260,6 +2268,7 @@ func TestFsyncSlowSyncSucceedsWithinSyncTimeout(t *testing.T) {
 	client := pb.NewObjectFSControllerClient(conn)
 	cache := NewNodeCache(1024 * 1024)
 	volumeID := "vol-slow-sync"
+	controllertest.MustCreateVolume(t, ctrlServer, volumeID)
 
 	// rpcTimeout is 1s, but syncTimeout is longer (5s)
 	fs := NewObjectFSWithTimeouts(client, volumeID, pb.WriteMode_FSYNC, cache, 1*time.Second, 5*time.Second)
@@ -2291,7 +2300,7 @@ func TestFsyncSlowSyncSucceedsWithinSyncTimeout(t *testing.T) {
 }
 
 func TestFUSETruncateReportsNewSizeOnFstatAndGetAttr(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "vol-trunc-stat-test")
 	defer cleanup()
 
 	cache := NewNodeCache(1024 * 1024)
@@ -2414,7 +2423,7 @@ func TestFUSESetAttrTruncateFailsWhenFlushFails(t *testing.T) {
 }
 
 func TestFUSEConcurrentOperationsRace(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "vol-concurrent-race")
 	defer cleanup()
 
 	volumeID := "vol-concurrent-race"
@@ -2653,7 +2662,7 @@ func TestFUSEMountXAttr(t *testing.T) {
 		t.Skip("skipping mount-level xattr test on non-linux OS")
 	}
 
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "vol-xattr-mount")
 	defer cleanup()
 
 	volumeID := "vol-xattr-mount"
@@ -2779,7 +2788,7 @@ func TestFUSEMountXAttr(t *testing.T) {
 }
 
 func TestRawFileSystemXAttrOperations(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "vol-raw-xattr")
 	defer cleanup()
 
 	cache := NewNodeCache(1024 * 1024)
@@ -2892,7 +2901,7 @@ func (c *xattrCountingClient) ListXAttr(ctx context.Context, in *pb.ListXAttrReq
 }
 
 func TestFUSEHandlerXAttrCountShortcut(t *testing.T) {
-	realClient, cleanup := createTestClient(t)
+	realClient, cleanup := createTestClient(t, "vol-xattr-shortcut")
 	defer cleanup()
 
 	countingClient := &xattrCountingClient{ObjectFSControllerClient: realClient}
@@ -2955,7 +2964,7 @@ func TestFUSEHandlerXAttrCountShortcut(t *testing.T) {
 
 func TestFUSEHandlerXAttrCountInvalidationAndPruning(t *testing.T) {
 	ctx := t.Context()
-	realClient, cleanup := createTestClient(t)
+	realClient, cleanup := createTestClient(t, "vol-xattr-invalidate")
 	defer cleanup()
 
 	cache := NewNodeCache(1024 * 1024)
@@ -3041,7 +3050,7 @@ func (c *recordingClient) TruncateFile(ctx context.Context, in *pb.TruncateFileR
 }
 
 func TestSyncFileToServiceCoalescesContiguousChunks(t *testing.T) {
-	baseClient, cleanup := createTestClient(t)
+	baseClient, cleanup := createTestClient(t, "vol-coalesce")
 	defer cleanup()
 
 	rec := &recordingClient{ObjectFSControllerClient: baseClient}
@@ -3093,7 +3102,7 @@ func TestSyncFileToServiceCoalescesContiguousChunks(t *testing.T) {
 }
 
 func TestSyncFileToServiceNonContiguousRuns(t *testing.T) {
-	baseClient, cleanup := createTestClient(t)
+	baseClient, cleanup := createTestClient(t, "vol-noncontiguous")
 	defer cleanup()
 
 	rec := &recordingClient{ObjectFSControllerClient: baseClient}
@@ -3150,7 +3159,7 @@ func TestSyncFileToServiceNonContiguousRuns(t *testing.T) {
 }
 
 func TestSyncFileToServiceSplitsAt32ChunksAnd2MiB(t *testing.T) {
-	baseClient, cleanup := createTestClient(t)
+	baseClient, cleanup := createTestClient(t, "vol-split-32")
 	defer cleanup()
 
 	rec := &recordingClient{ObjectFSControllerClient: baseClient}
@@ -3201,7 +3210,7 @@ func TestSyncFileToServiceSplitsAt32ChunksAnd2MiB(t *testing.T) {
 }
 
 func TestSyncFileToServicePartialChunkBoundary(t *testing.T) {
-	baseClient, cleanup := createTestClient(t)
+	baseClient, cleanup := createTestClient(t, "vol-partial")
 	defer cleanup()
 
 	rec := &recordingClient{ObjectFSControllerClient: baseClient}
@@ -3245,7 +3254,7 @@ func TestSyncFileToServicePartialChunkBoundary(t *testing.T) {
 }
 
 func TestSyncFileToServiceRPCFailureLeavesChunksDirty(t *testing.T) {
-	baseClient, cleanup := createTestClient(t)
+	baseClient, cleanup := createTestClient(t, "vol-fail")
 	defer cleanup()
 
 	rec := &recordingClient{
@@ -3284,7 +3293,7 @@ func TestSyncFileToServiceRPCFailureLeavesChunksDirty(t *testing.T) {
 }
 
 func TestSyncFileToServiceConcurrentWritePreservesDirtyGeneration(t *testing.T) {
-	baseClient, cleanup := createTestClient(t)
+	baseClient, cleanup := createTestClient(t, "vol-race")
 	defer cleanup()
 
 	cache := NewNodeCache(8 * 1024 * 1024)
@@ -3347,7 +3356,7 @@ func TestSyncFileToServiceConcurrentWritePreservesDirtyGeneration(t *testing.T) 
 }
 
 func TestSyncFileToServiceRetriesFailedTruncateAndClearsSizeGen(t *testing.T) {
-	baseClient, cleanup := createTestClient(t)
+	baseClient, cleanup := createTestClient(t, "vol-retry-trunc")
 	defer cleanup()
 
 	rec := &recordingClient{
@@ -3423,7 +3432,7 @@ func TestSyncFileToServiceRetriesFailedTruncateAndClearsSizeGen(t *testing.T) {
 }
 
 func TestSyncFileToServiceOrderingDirtySizeBeforeChunksAndDropsBeyondEOF(t *testing.T) {
-	baseClient, cleanup := createTestClient(t)
+	baseClient, cleanup := createTestClient(t, "vol-ordering")
 	defer cleanup()
 
 	rec := &recordingClient{
@@ -3534,7 +3543,7 @@ func (h *hookClient) WriteFile(ctx context.Context, in *pb.WriteFileRequest, opt
 }
 
 func TestFUSETruncateZeroThenGrowReadsZeros(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "test-fuse-trunc-zero-grow")
 	defer cleanup()
 
 	volumeID := "test-fuse-trunc-zero-grow"
@@ -3638,12 +3647,12 @@ func TestWritePartialChunkReadFileFailureReturnsEIO(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			baseClient, cleanup := createTestClient(t)
+			volumeID := "test-write-fill-" + tc.name
+			baseClient, cleanup := createTestClient(t, volumeID)
 			defer cleanup()
 
 			faultClient := &faultReadFileClient{ObjectFSControllerClient: baseClient}
 			cache := NewNodeCache(8 * 1024 * 1024)
-			volumeID := "test-write-fill-" + tc.name
 			rawFS := NewObjectFS(faultClient, volumeID, pb.WriteMode_LAZY, cache)
 
 			var createOut fuse.CreateOut
@@ -3767,7 +3776,7 @@ func TestWritePartialChunkReadFileFailureReturnsEIO(t *testing.T) {
 }
 
 func TestLargeSequentialWriteCrossesStagingCapAndSucceeds(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "vol-large-seq-200mb")
 	defer cleanup()
 
 	volumeID := "vol-large-seq-200mb"
@@ -3821,7 +3830,7 @@ func TestLargeSequentialWriteCrossesStagingCapAndSucceeds(t *testing.T) {
 }
 
 func TestBudgetTriggeredSyncFlushesAcrossMultipleDirtyFiles(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "vol-multi-file-budget")
 	defer cleanup()
 
 	volumeID := "vol-multi-file-budget"
@@ -3892,7 +3901,7 @@ func (c *concurrencyTrackingClient) ReadFile(ctx context.Context, in *pb.ReadFil
 }
 
 func TestFUSEReadConcurrentChunks(t *testing.T) {
-	baseClient, cleanup := createTestClient(t)
+	baseClient, cleanup := createTestClient(t, "vol-concurrent-read-test")
 	defer cleanup()
 
 	trackClient := &concurrencyTrackingClient{
@@ -3993,6 +4002,7 @@ func TestPushDirtyChunksToStaging_DrainAndRetryOnInitialENOSPC(t *testing.T) {
 
 	client := pb.NewObjectFSControllerClient(conn)
 	volumeID := "vol-enospc-drain-retry"
+	controllertest.MustCreateVolume(t, server, volumeID)
 	cache := NewNodeCache(10 * 1024 * 1024)
 	rawFS := NewObjectFS(client, volumeID, pb.WriteMode_LAZY, cache)
 
@@ -4058,7 +4068,7 @@ func TestPushDirtyChunksToStaging_DrainAndRetryOnInitialENOSPC(t *testing.T) {
 
 func TestDiskBlobCacheColdAndWarmRead(t *testing.T) {
 	ctx := t.Context()
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "vol-disk-cache-warm")
 	defer cleanup()
 
 	volumeID := "vol-disk-cache-warm"
@@ -4139,7 +4149,7 @@ func TestDiskBlobCacheColdAndWarmRead(t *testing.T) {
 
 func TestDiskBlobCachePrefetchOnOpen(t *testing.T) {
 	ctx := t.Context()
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "vol-prefetch-open")
 	defer cleanup()
 
 	volumeID := "vol-prefetch-open"
@@ -4225,7 +4235,7 @@ func TestDiskBlobCachePrefetchOnOpen(t *testing.T) {
 
 func TestDiskBlobCacheSequentialReadPrefetchExtension(t *testing.T) {
 	ctx := t.Context()
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "vol-prefetch-seq")
 	defer cleanup()
 
 	volumeID := "vol-prefetch-seq"
@@ -4318,7 +4328,7 @@ func TestDiskBlobCacheSequentialReadPrefetchExtension(t *testing.T) {
 
 func TestDiskBlobCacheRemountThroughput(t *testing.T) {
 	ctx := t.Context()
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "vol-remount-benchmark")
 	defer cleanup()
 
 	volumeID := "vol-remount-benchmark"
@@ -4424,7 +4434,7 @@ func TestDiskBlobCacheRemountThroughput(t *testing.T) {
 
 func TestTwoClientsCrossNodeWriteVisibleViaWatcher(t *testing.T) {
 	ctx := t.Context()
-	clientA, cleanup := createTestClient(t)
+	clientA, cleanup := createTestClient(t, "vol-cross-node-watch")
 	defer cleanup()
 	clientB := clientA
 
@@ -4547,7 +4557,7 @@ func TestTwoClientsCrossNodeWriteVisibleViaWatcher(t *testing.T) {
 
 func TestSharedDiskBlobCacheAcrossMounts(t *testing.T) {
 	ctx := t.Context()
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "vol-mount-1", "vol-mount-2")
 	defer cleanup()
 
 	sharedDir := t.TempDir()
@@ -4673,6 +4683,7 @@ func TestDirtyReadSurvivesControllerRestartWhileSyncInFlight(t *testing.T) {
 		controller.WithServerWAL(clientDir1, bt.Target, walclient.Witness),
 		controller.WithServerWALDialOptions(bt.DialOpts...),
 	)
+	controllertest.MustCreateVolume(t, ctrl1, volumeID)
 	pb.RegisterObjectFSControllerServer(grpcServer1, ctrl1)
 	go func() { _ = grpcServer1.Serve(lis1) }()
 
@@ -4832,7 +4843,7 @@ func TestDirtyReadSurvivesControllerRestartWhileSyncInFlight(t *testing.T) {
 }
 
 func TestFUSEFallocateAllocate(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "vol-falloc-alloc")
 	defer cleanup()
 
 	volumeID := "vol-falloc-alloc"
@@ -4934,7 +4945,7 @@ func TestFUSEFallocateAllocate(t *testing.T) {
 }
 
 func TestFUSEFallocateKeepSize(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "vol-falloc-keepsize")
 	defer cleanup()
 
 	volumeID := "vol-falloc-keepsize"
@@ -4996,7 +5007,7 @@ func TestFUSEFallocateKeepSize(t *testing.T) {
 }
 
 func TestFUSEFallocatePunchHoleWholeChunks(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "vol-punch-whole")
 	defer cleanup()
 
 	volumeID := "vol-punch-whole"
@@ -5114,7 +5125,7 @@ func TestFUSEFallocatePunchHoleWholeChunks(t *testing.T) {
 }
 
 func TestFUSEFallocatePunchHolePartialChunks(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "vol-punch-partial")
 	defer cleanup()
 
 	volumeID := "vol-punch-partial"
@@ -5210,7 +5221,7 @@ func TestFUSEFallocatePunchHolePartialChunks(t *testing.T) {
 }
 
 func TestFUSEFallocateZeroRangeGrowsSize(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "vol-zero-range")
 	defer cleanup()
 
 	volumeID := "vol-zero-range"
@@ -5285,7 +5296,7 @@ func TestFUSEFallocateZeroRangeGrowsSize(t *testing.T) {
 }
 
 func TestFUSEFallocateUnsupportedModes(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "vol-unsupported")
 	defer cleanup()
 
 	volumeID := "vol-unsupported"
@@ -5364,7 +5375,7 @@ func TestFUSEFallocateUnsupportedModes(t *testing.T) {
 }
 
 func TestFUSEFallocateMultiClientReadsZeros(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "vol-multi-client-punch")
 	defer cleanup()
 
 	volumeID := "vol-multi-client-punch"
@@ -5641,7 +5652,7 @@ func TestWatchEventDecisionLogic(t *testing.T) {
 }
 
 func TestCrossNodeWatchVolumeKernelNotifications(t *testing.T) {
-	clientA, cleanup := createTestClient(t)
+	clientA, cleanup := createTestClient(t, "vol-cross-node-notify")
 	defer cleanup()
 	clientB := clientA
 
@@ -5766,7 +5777,7 @@ func TestCrossNodeWatchVolumeKernelNotifications(t *testing.T) {
 // ObjectFS.Write must clamp or discard the write so NodeCache does not re-extend the file to a
 // page boundary or resurrect bytes past EOF.
 func TestWriteCacheWritebackPastEOFStaleKernelSize(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "vol-mmap-writeback")
 	defer cleanup()
 
 	volumeID := "vol-mmap-writeback"
@@ -5819,7 +5830,7 @@ func TestWriteCacheWritebackPastEOFStaleKernelSize(t *testing.T) {
 // (such as when the local kernel's i_size was stale relative to the truncate) is safely
 // discarded or clamped, preserving the truncated file size and avoiding resurrecting truncated data.
 func TestWriteCacheWritebackAfterRemoteTruncate(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "vol-mmap-truncate")
 	defer cleanup()
 
 	volumeID := "vol-mmap-truncate"
@@ -5917,7 +5928,7 @@ func TestWriteCacheWritebackAfterRemoteTruncate(t *testing.T) {
 // GetAttr to the controller fails during a WRITE_CACHE writeback, Write returns an EIO
 // status rather than silently proceeding without clamping.
 func TestWriteCacheWritebackGetAttrFailureReturnsEIO(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "vol-mmap-getattr-err")
 	defer cleanup()
 
 	volumeID := "vol-mmap-getattr-err"
@@ -6151,7 +6162,7 @@ func TestDirectoryGetAttrDoesNotSuppressDeleteNotify(t *testing.T) {
 }
 
 func TestTwoClientNoSelfInvalidation(t *testing.T) {
-	clientA, cleanup := createTestClient(t)
+	clientA, cleanup := createTestClient(t, "vol-no-self-invalidation")
 	defer cleanup()
 	clientB := clientA
 
@@ -6271,7 +6282,7 @@ func TestTwoClientNoSelfInvalidation(t *testing.T) {
 }
 
 func TestFOPENKeepCache(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "test-keep-cache-vol")
 	defer cleanup()
 
 	volumeID := "test-keep-cache-vol"
@@ -6312,7 +6323,7 @@ func TestFOPENKeepCache(t *testing.T) {
 }
 
 func TestInodeLookupCountTracking(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "test-lookup-tracking-vol")
 	defer cleanup()
 
 	volumeID := "test-lookup-tracking-vol"
@@ -6456,7 +6467,7 @@ func TestInodeLookupCountTracking(t *testing.T) {
 }
 
 func TestHealthGatedTimeouts(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "test-gated-timeouts-vol")
 	defer cleanup()
 
 	volumeID := "test-gated-timeouts-vol"
@@ -6576,7 +6587,7 @@ func TestHealthGatedTimeouts(t *testing.T) {
 
 func TestReconnectSweep(t *testing.T) {
 	ctx := t.Context()
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "test-reconnect-sweep-vol")
 	defer cleanup()
 
 	volumeID := "test-reconnect-sweep-vol"
@@ -6701,7 +6712,7 @@ func TestReconnectSweep(t *testing.T) {
 
 func TestTwoClientsDentryAndInodeReconnectSweep(t *testing.T) {
 	ctx := t.Context()
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "test-two-clients-sweep-vol")
 	defer cleanup()
 
 	volumeID := "test-two-clients-sweep-vol"
@@ -6800,7 +6811,7 @@ func TestTwoClientsDentryAndInodeReconnectSweep(t *testing.T) {
 }
 
 func TestStartWatcherHealthAndSweep(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "test-watcher-health-vol")
 	defer cleanup()
 
 	volumeID := "test-watcher-health-vol"
@@ -6992,7 +7003,7 @@ func (c *recordingControllerClient) getLastRequest() *pb.FsyncRequest {
 }
 
 func TestSyncVolumeNonBlockingTrigger(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "vol-sync-trigger-test")
 	defer cleanup()
 
 	recClient := &recordingControllerClient{ObjectFSControllerClient: client}
@@ -7062,7 +7073,7 @@ func TestSyncVolumeNonBlockingTrigger(t *testing.T) {
 }
 
 func TestSyncOnClose_SyncsOnlyClosedInode(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "vol-sync-on-close-inode-test")
 	defer cleanup()
 
 	recClient := &recordingControllerClient{ObjectFSControllerClient: client}
@@ -7190,7 +7201,7 @@ func (c *fsyncConcurrencyTrackingClient) Fsync(ctx context.Context, in *pb.Fsync
 }
 
 func TestSyncClosedInodes_TenClosedInodesOverlapInTime(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	client, cleanup := createTestClient(t, "vol-concurrent-fsync-overlap-test")
 	defer cleanup()
 
 	trackClient := &fsyncConcurrencyTrackingClient{ObjectFSControllerClient: client}
@@ -7241,10 +7252,7 @@ func TestSyncClosedInodes_TenClosedInodesOverlapInTime(t *testing.T) {
 func TestOpen_ReaderCacheInvalidationOnMovedStreamPosition(t *testing.T) {
 	ctx := t.Context()
 	ctrlServer := controllertest.NewTestServer(nil)
-	vol, err := ctrlServer.GetVolume("test-open-inval-vol")
-	if err != nil {
-		t.Fatalf("GetVolume failed: %v", err)
-	}
+	vol := controllertest.MustCreateVolume(t, ctrlServer, "test-open-inval-vol")
 	vol.SetConsistencyMode(pb.ConsistencyMode_CLOSE_TO_OPEN)
 
 	lis := bufconn.Listen(1024 * 1024)
@@ -7353,10 +7361,7 @@ func TestCloseToOpen_TwoNodeReaderCacheInvalidation(t *testing.T) {
 	defer func() { _ = ctrlServer.Close() }()
 
 	volumeID := "test-c2o-unit-vol"
-	vol, err := ctrlServer.GetVolume(volumeID)
-	if err != nil {
-		t.Fatalf("GetVolume failed: %v", err)
-	}
+	vol := controllertest.MustCreateVolume(t, ctrlServer, volumeID)
 	vol.SetConsistencyMode(pb.ConsistencyMode_CLOSE_TO_OPEN)
 
 	lis := bufconn.Listen(4 * 1024 * 1024)
@@ -7772,15 +7777,14 @@ func TestFUSEXAttrOperationsSetDistinctRequestIDs(t *testing.T) {
 }
 
 func TestWriteInsideSyncedFilePreservesSize(t *testing.T) {
-	client, cleanup := createTestClient(t)
-	defer cleanup()
-
 	const (
 		volumeID    = "vol-write-inside-synced-size"
 		initialSize = 0x93a5d0
 		writeOffset = 0x190000
 		chunkSize   = int(DefaultChunkSize)
 	)
+	client, cleanup := createTestClient(t, volumeID)
+	defer cleanup()
 
 	diskCache, err := NewDiskBlobCache(t.Context(), t.TempDir(), 16*1024*1024)
 	if err != nil {

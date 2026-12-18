@@ -121,6 +121,7 @@ func TestSyncBarrier_FsyncWaitsOnNewestCommitSequence(t *testing.T) {
 	}()
 
 	volumeID := "test-sync-barrier-fsync"
+	volume := mustCreateVolume(t, server, volumeID)
 	createResponse, err := server.CreateFile(ctx, &pb.CreateFileRequest{
 		VolumeId:    volumeID,
 		ParentInode: 1,
@@ -129,11 +130,6 @@ func TestSyncBarrier_FsyncWaitsOnNewestCommitSequence(t *testing.T) {
 	})
 	if err != nil || createResponse.GetError() != 0 {
 		t.Fatalf("CreateFile failed: %v (code %d)", err, createResponse.GetError())
-	}
-
-	volume, err := server.getOrCreateVolume(t.Context(), volumeID)
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}
 
 	expectedPosition := volume.Position()
@@ -178,6 +174,7 @@ func TestSyncBarrier_EmptyFilteredSyncWaitsOnNewestCommitSequence(t *testing.T) 
 	}()
 
 	volumeID := "test-sync-barrier-filtered"
+	volume := mustCreateVolume(t, server, volumeID)
 	createResponse, err := server.CreateFile(ctx, &pb.CreateFileRequest{
 		VolumeId:    volumeID,
 		ParentInode: 1,
@@ -199,11 +196,6 @@ func TestSyncBarrier_EmptyFilteredSyncWaitsOnNewestCommitSequence(t *testing.T) 
 	})
 	if err != nil || writeResponse.GetError() != 0 {
 		t.Fatalf("WriteFile failed: %v (code %d)", err, writeResponse.GetError())
-	}
-
-	volume, err := server.getOrCreateVolume(t.Context(), volumeID)
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
 	}
 
 	expectedPosition := volume.Position()
@@ -270,6 +262,7 @@ func TestSyncBarrier_EmptySyncFlushFailureReturnsError(t *testing.T) {
 		server := newPermanentServer(t, stream)
 
 		volumeID := "test-sync-barrier-flush-fsync"
+		volume := mustCreateVolume(t, server, volumeID)
 		createResponse, err := server.CreateFile(ctx, &pb.CreateFileRequest{
 			VolumeId:    volumeID,
 			ParentInode: 1,
@@ -280,11 +273,6 @@ func TestSyncBarrier_EmptySyncFlushFailureReturnsError(t *testing.T) {
 			t.Fatalf("CreateFile failed: %v (code %d)", err, createResponse.GetError())
 		}
 		fileInodeID := createResponse.GetAttr().GetInode().GetIno()
-
-		volume, err := server.getOrCreateVolume(t.Context(), volumeID)
-		if err != nil {
-			t.Fatalf("getOrCreateVolume failed: %v", err)
-		}
 
 		volume.stagingMu.Lock()
 		waitChannel := make(chan syncResult, 1)
@@ -305,6 +293,7 @@ func TestSyncBarrier_EmptySyncFlushFailureReturnsError(t *testing.T) {
 		server := newPermanentServer(t, stream)
 
 		volumeID := "test-sync-barrier-flush-empty-volume"
+		volume := mustCreateVolume(t, server, volumeID)
 		createResponse, err := server.CreateFile(ctx, &pb.CreateFileRequest{
 			VolumeId:    volumeID,
 			ParentInode: 1,
@@ -315,11 +304,6 @@ func TestSyncBarrier_EmptySyncFlushFailureReturnsError(t *testing.T) {
 			t.Fatalf("CreateFile failed: %v (code %d)", err, createResponse.GetError())
 		}
 		fileInodeID := createResponse.GetAttr().GetInode().GetIno()
-
-		volume, err := server.getOrCreateVolume(t.Context(), volumeID)
-		if err != nil {
-			t.Fatalf("getOrCreateVolume failed: %v", err)
-		}
 
 		volume.stagingMu.Lock()
 		waitChannel := make(chan syncResult, 1)
@@ -339,6 +323,7 @@ func TestSyncBarrier_EmptySyncFlushFailureReturnsError(t *testing.T) {
 		server := newPermanentServer(t, stream)
 
 		volumeID := "test-sync-barrier-flush-empty-filter"
+		volume := mustCreateVolume(t, server, volumeID)
 		createResponse, err := server.CreateFile(ctx, &pb.CreateFileRequest{
 			VolumeId:    volumeID,
 			ParentInode: 1,
@@ -360,11 +345,6 @@ func TestSyncBarrier_EmptySyncFlushFailureReturnsError(t *testing.T) {
 		})
 		if err != nil || writeResponse.GetError() != 0 {
 			t.Fatalf("WriteFile failed: %v (code %d)", err, writeResponse.GetError())
-		}
-
-		volume, err := server.getOrCreateVolume(t.Context(), volumeID)
-		if err != nil {
-			t.Fatalf("getOrCreateVolume failed: %v", err)
 		}
 
 		targetInodeID := stagedInodeID + 1000
@@ -389,10 +369,7 @@ func newBarrierTestVolume(t *testing.T, stream *recordingStream, volumeID string
 		WithServerStreamFactory(func(string) (walclient.Stream, error) { return stream, nil }),
 		WithServerDurability(walclient.Witness),
 	)
-	volume, err := server.getOrCreateVolume(t.Context(), volumeID)
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
+	volume := mustCreateVolume(t, server, volumeID)
 	return server, volume
 }
 

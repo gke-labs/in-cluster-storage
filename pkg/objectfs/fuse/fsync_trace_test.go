@@ -116,6 +116,7 @@ func TestFUSEFsyncTracing(t *testing.T) {
 	})
 
 	const volumeID = "vol-trace-fsync"
+	controllertest.MustCreateVolume(t, wrapper.Server, volumeID)
 	objectFS := NewObjectFS(pb.NewObjectFSControllerClient(connection), volumeID, pb.WriteMode_FSYNC, NewNodeCache(1024*1024))
 
 	var createOut fuse.CreateOut

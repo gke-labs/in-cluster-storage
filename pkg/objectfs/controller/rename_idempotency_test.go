@@ -55,6 +55,7 @@ func TestRenameIdempotency_AcrossSnapshotReload(t *testing.T) {
 	}
 
 	server1 := newController()
+	mustCreateVolume(t, server1, volumeID)
 	var parentInodes [2]uint64
 	for i, name := range []string{"source", "destination"} {
 		dir, err := server1.Mkdir(ctx, &pb.MkdirRequest{VolumeId: volumeID, ParentInode: 1, Name: name, Mode: 0755})

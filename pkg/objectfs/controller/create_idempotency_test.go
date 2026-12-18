@@ -73,6 +73,7 @@ func TestCreateIdempotency_MkdirAcrossSnapshotReload(t *testing.T) {
 	}
 
 	server1 := newController()
+	mustCreateVolume(t, server1, volumeID)
 	first, err := server1.Mkdir(ctx, &pb.MkdirRequest{VolumeId: volumeID, ParentInode: 1, Name: "alpha", Mode: 0750, RequestId: keyA})
 	if err != nil || first.GetError() != 0 {
 		t.Fatalf("initial Mkdir: err=%v errno=%d", err, first.GetError())
@@ -118,6 +119,7 @@ func TestCreateIdempotency_SymlinkAndLink(t *testing.T) {
 	ctx := t.Context()
 	server := NewTestServer(t, NewMemoryBackend())
 	const volumeID = "test-create-idempotency"
+	mustCreateVolume(t, server, volumeID)
 	keyA, keyB := []byte("create-key-a"), []byte("create-key-b")
 
 	verifyCreateRepeat(t, "Symlink", keyA, keyB, func(requestID []byte) (*pb.EntryAttr, int32, error) {
@@ -149,6 +151,7 @@ func TestCreateIdempotency_SpecialFile(t *testing.T) {
 	ctx := t.Context()
 	server := NewTestServer(t, NewMemoryBackend())
 	const volumeID = "test-special-file-idempotency"
+	volume := mustCreateVolume(t, server, volumeID)
 	keyA, keyB := []byte("special-key-a"), []byte("special-key-b")
 
 	repeat := verifyCreateRepeat(t, "CreateFile special", keyA, keyB, func(requestID []byte) (*pb.EntryAttr, int32, error) {
@@ -160,7 +163,6 @@ func TestCreateIdempotency_SpecialFile(t *testing.T) {
 	if repeat.GetInode().GetRdev() != 0x0103 {
 		t.Fatalf("repeat special file rdev: got %#x, want 0x103", repeat.GetInode().GetRdev())
 	}
-	volume := mustGetVolume(t, server, volumeID)
 	positionBefore := volume.Position()
 	if response, err := server.CreateFile(ctx, &pb.CreateFileRequest{
 		VolumeId: volumeID, ParentInode: 1, Name: "dev0", Mode: syscall.S_IFCHR | 0666, Rdev: 0x0103, RequestId: keyA,
@@ -207,13 +209,13 @@ func TestCreateIdempotency_ExclusiveRegularFileAcrossSnapshotReload(t *testing.T
 	}
 
 	server1 := newController()
+	volume1 := mustCreateVolume(t, server1, volumeID)
 	request := &pb.CreateFileRequest{VolumeId: volumeID, ParentInode: 1, Name: "exclusive.txt", Mode: 0600, Exclusive: true, RequestId: keyA}
 	first, err := server1.CreateFile(ctx, request)
 	if err != nil || first.GetError() != 0 || first.GetFh() == 0 {
 		t.Fatalf("initial exclusive CreateFile: err=%v errno=%d fh=%d", err, first.GetError(), first.GetFh())
 	}
 	inodeID := first.GetAttr().GetInode().GetIno()
-	volume1 := mustGetVolume(t, server1, volumeID)
 	assertHandles("initial", volume1, inodeID, 1)
 
 	payload := []byte("written-between-retries")

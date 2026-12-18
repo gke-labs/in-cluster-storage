@@ -344,6 +344,7 @@ func TestSdsCatObjectFSStream(t *testing.T) {
 
 	server := controllertest.NewTestServer(backend, controller.WithServerTempWALDir(walDir))
 	defer func() { _ = server.Close() }()
+	controllertest.MustCreateVolume(t, server, volumeID)
 
 	_, err := server.Mkdir(ctx, &objectfspb.MkdirRequest{VolumeId: volumeID, ParentInode: 1, Name: "cats", Mode: 0755})
 	if err != nil {

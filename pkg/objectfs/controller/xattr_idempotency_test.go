@@ -55,6 +55,7 @@ func TestXAttrIdempotency_SetAndRemove(t *testing.T) {
 	}
 
 	server1 := newController()
+	mustCreateVolume(t, server1, volumeID)
 	createFile := func(name string) uint64 {
 		t.Helper()
 		created, err := server1.CreateFile(ctx, &pb.CreateFileRequest{VolumeId: volumeID, ParentInode: 1, Name: name, Mode: 0644})

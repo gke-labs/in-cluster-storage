@@ -30,6 +30,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/container-storage-interface/spec/lib/go/csi"
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller/controllertest"
@@ -140,6 +141,7 @@ func startTestServer(t *testing.T) (*fakeObjectFSControllerServer, string, func(
 	server := controllertest.NewTestServer(backend)
 	fakeServer := &fakeObjectFSControllerServer{Server: server}
 	pb.RegisterObjectFSControllerServer(grpcServer, fakeServer)
+	csi.RegisterControllerServer(grpcServer, controller.NewCSIController(server))
 
 	go func() {
 		_ = grpcServer.Serve(lis)
@@ -171,6 +173,7 @@ func startTestUnixServer(t *testing.T) (*controller.Server, string, func()) {
 	backend := controller.NewMemoryBackend()
 	server := controllertest.NewTestServer(backend)
 	pb.RegisterObjectFSControllerServer(grpcServer, server)
+	csi.RegisterControllerServer(grpcServer, controller.NewCSIController(server))
 
 	go func() {
 		_ = grpcServer.Serve(lis)
@@ -237,6 +240,7 @@ func TestBlobsListAndGet(t *testing.T) {
 
 	// 3. Create files in a volume and flush to generate blobs
 	volumeID := "vol-test-ctl"
+	controllertest.MustCreateVolume(t, server.Server, volumeID)
 	content1 := bytes.Repeat([]byte("Hello World from ObjectFS Blobs!"), 200)
 	content2 := bytes.Repeat([]byte("Second blob data for verifying multiple blobs in listing"), 100)
 
@@ -370,6 +374,7 @@ func TestBlobsOverUnixSocket(t *testing.T) {
 	defer cleanup()
 
 	volumeID := "unix-vol"
+	controllertest.MustCreateVolume(t, server, volumeID)
 	content := bytes.Repeat([]byte("Testing objectfsctl over Unix domain socket "), 100)
 	h := sha256.Sum256(content)
 	sha := fmt.Sprintf("%x", h)
@@ -430,6 +435,7 @@ func TestVolumesList(t *testing.T) {
 	// 3. Create files in 3 volumes
 	volNames := []string{"vol-z", "vol-a", "vol-m"}
 	for _, v := range volNames {
+		controllertest.MustCreateVolume(t, server.Server, v)
 		_, err := server.CreateFile(ctx, &pb.CreateFileRequest{
 			VolumeId:       v,
 			ParentInode:    1,
@@ -517,6 +523,7 @@ func TestSnapshotsListAndCreate(t *testing.T) {
 	}
 
 	// 3. Create file in volume
+	controllertest.MustCreateVolume(t, server.Server, volumeID)
 	_, err = server.CreateFile(ctx, &pb.CreateFileRequest{
 		VolumeId:       volumeID,
 		ParentInode:    1,
@@ -627,6 +634,7 @@ func TestVolumesAndSnapshotsOverUnixSocket(t *testing.T) {
 	defer cleanup()
 
 	volumeID := "unix-snap-vol"
+	controllertest.MustCreateVolume(t, server, volumeID)
 	_, err := server.CreateFile(ctx, &pb.CreateFileRequest{
 		VolumeId:       volumeID,
 		ParentInode:    1,
@@ -703,6 +711,7 @@ func TestCheckpointCommand(t *testing.T) {
 	defer cleanup()
 
 	volumeID := "test-checkpoint-vol"
+	controllertest.MustCreateVolume(t, server.Server, volumeID)
 
 	// Missing volume argument
 	_, err := executeCommand("--server", serverAddr, "checkpoint")
@@ -918,6 +927,8 @@ func TestVolumesRepairAndDegradedDisplay(t *testing.T) {
 	serverAddr := lis.Addr().String()
 
 	// 1. Initial creation of both volumes
+	controllertest.MustCreateVolume(t, server, volHealthy)
+	controllertest.MustCreateVolume(t, server, volRepair)
 	_, err = server.CreateFile(ctx, &pb.CreateFileRequest{
 		VolumeId:       volHealthy,
 		ParentInode:    1,
@@ -1151,5 +1162,27 @@ func TestSnapshotsDeleteCommand(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "cannot delete newest snapshot") || !strings.Contains(err.Error(), volumeID) || !strings.Contains(err.Error(), snapshotName) {
 		t.Fatalf("expected error containing status error, volume ID, and snapshot name, got: %v", err)
+	}
+}
+
+func TestVolumesCreateCommand(t *testing.T) {
+	_, serverAddr, cleanup := startTestServer(t)
+	defer cleanup()
+
+	if _, err := executeCommand("volumes", "create", "cli-create-vol"); err == nil || !strings.Contains(err.Error(), "--server is required") {
+		t.Fatalf("expected --server is required error, got: %v", err)
+	}
+	if _, err := executeCommand("--server", serverAddr, "volumes", "create"); err == nil {
+		t.Fatalf("expected error when volume argument is missing")
+	}
+
+	out, err := executeCommand("--server", serverAddr, "volumes", "create", "cli-create-vol")
+	if err != nil || !strings.Contains(out, "Created volume cli-create-vol") {
+		t.Fatalf("volumes create failed: out=%q err=%v", out, err)
+	}
+
+	listOut, err := executeCommand("--server", serverAddr, "volumes", "list")
+	if err != nil || !strings.Contains(listOut, "cli-create-vol") {
+		t.Fatalf("volumes list after create: out=%q err=%v", listOut, err)
 	}
 }

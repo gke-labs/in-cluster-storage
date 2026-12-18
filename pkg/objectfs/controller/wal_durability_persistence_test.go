@@ -78,10 +78,7 @@ func TestWALDurability_WaitsUseEffectiveLevel(t *testing.T) {
 		}
 	}()
 
-	volume, err := server.getOrCreateVolume(t.Context(), "vol-effective-level")
-	if err != nil {
-		t.Fatalf("getOrCreateVolume: %v", err)
-	}
+	volume := mustCreateVolume(t, server, "vol-effective-level")
 
 	var lastObservedCount int64
 	assertWaitAdvanced := func(expected walclient.Level) {
@@ -150,10 +147,7 @@ func TestWALDurability_PersistRejections(t *testing.T) {
 			t.Errorf("server.Close: %v", err)
 		}
 	}()
-	volume, err := server.getOrCreateVolume(t.Context(), "vol-reject")
-	if err != nil {
-		t.Fatalf("getOrCreateVolume: %v", err)
-	}
+	volume := mustCreateVolume(t, server, "vol-reject")
 	for _, invalid := range []pb.WalDurability{pb.WalDurability_WAL_DURABILITY_UNSPECIFIED, pb.WalDurability(999)} {
 		if err := volume.PersistWalDurability(ctx, invalid); err == nil {
 			t.Fatalf("expected error for invalid durability %v, got nil", invalid)
@@ -169,17 +163,11 @@ func TestWALDurability_SurvivesRestartAndControllerDefault(t *testing.T) {
 	environment := newDurabilityTestEnvironment(t, ctx)
 
 	server1 := newServerWithWALDurability(t, environment, walclient.Local)
-	storedVolume, err := server1.getOrCreateVolume(t.Context(), "vol-stored")
-	if err != nil {
-		t.Fatalf("getOrCreateVolume: %v", err)
-	}
+	storedVolume := mustCreateVolume(t, server1, "vol-stored")
 	if err := storedVolume.PersistWalDurability(ctx, pb.WalDurability_WITNESS); err != nil {
 		t.Fatalf("PersistWalDurability: %v", err)
 	}
-	unstoredVolume, err := server1.getOrCreateVolume(t.Context(), "vol-unstored")
-	if err != nil {
-		t.Fatalf("getOrCreateVolume: %v", err)
-	}
+	unstoredVolume := mustCreateVolume(t, server1, "vol-unstored")
 	assertVolumeDurabilitySettings(t, unstoredVolume, pb.WalDurability_LOCAL, pb.WalDurability_WAL_DURABILITY_UNSPECIFIED)
 	assertVolumeWALDurability(ctx, t, server1, "vol-stored", pb.WalDurability_WITNESS)
 	assertVolumeWALDurability(ctx, t, server1, "vol-unstored", pb.WalDurability_WAL_DURABILITY_UNSPECIFIED)

@@ -52,14 +52,12 @@ func TestTruncateDuringInFlightSync(t *testing.T) {
 
 			bufferTest, _ := buffertest.Start(ctx, t, buffertest.WithBackend(backend))
 			volumeID := "truncate-inflight-" + testCase.name
-			openVolume := func() (*Server, *Volume) {
-				server := NewTestServer(t, backend, WithServerWAL(t.TempDir(), bufferTest.Target, walclient.Witness), WithServerWALDialOptions(bufferTest.DialOpts...))
-				volume, err := server.getOrCreateVolume(ctx, volumeID)
-				must(err)
-				return server, volume
+			newServer := func() *Server {
+				return NewTestServer(t, backend, WithServerWAL(t.TempDir(), bufferTest.Target, walclient.Witness), WithServerWALDialOptions(bufferTest.DialOpts...))
 			}
 
-			server1, volume1 := openVolume()
+			server1 := newServer()
+			volume1 := mustCreateVolume(t, server1, volumeID)
 			created, err := volume1.CreateFile(ctx, &pb.CreateFileRequest{ParentInode: 1, Name: "file.bin", Mode: 0644})
 			must(err)
 			inodeID := created.GetInode().GetIno()
@@ -103,7 +101,9 @@ func TestTruncateDuringInFlightSync(t *testing.T) {
 
 			verify("live", volume1)
 			must(server1.Close())
-			_, volume2 := openVolume()
+			server2 := newServer()
+			volume2, err := server2.getOrCreateVolume(ctx, volumeID)
+			must(err)
 			verify("reloaded", volume2)
 		})
 	}

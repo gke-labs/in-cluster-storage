@@ -45,6 +45,7 @@ func TestCheckpointAppendPrefixAndRest(t *testing.T) {
 	ctx := t.Context()
 	server := controllertest.NewTestServer(nil)
 	volumeID := "test-append-prefix-vol"
+	controllertest.MustCreateVolume(t, server, volumeID)
 
 	lis := bufconn.Listen(1024 * 1024)
 	grpcServer := grpc.NewServer()
@@ -261,6 +262,7 @@ func TestStartExclusiveLocalSync_ExplicitTrigger(t *testing.T) {
 	ctx := t.Context()
 	server := controllertest.NewTestServer(nil)
 	volumeID := "test-sync-explicit-vol"
+	controllertest.MustCreateVolume(t, server, volumeID)
 
 	lis := bufconn.Listen(1024 * 1024)
 	grpcServer := grpc.NewServer()
@@ -345,6 +347,7 @@ func TestStartExclusiveLocalSync_IntervalTrigger(t *testing.T) {
 
 	server := controllertest.NewTestServer(nil)
 	volumeID := "test-sync-interval-vol"
+	controllertest.MustCreateVolume(t, server, volumeID)
 
 	lis := bufconn.Listen(1024 * 1024)
 	grpcServer := grpc.NewServer()
@@ -917,6 +920,7 @@ func TestReplayOperations_CreateUnlinkDeletesInode(t *testing.T) {
 		}
 	})
 	const volumeID = "test-replay-create-unlink-vol"
+	controllertest.MustCreateVolume(t, server, volumeID)
 
 	listener := bufconn.Listen(1024 * 1024)
 	grpcServer := grpc.NewServer()

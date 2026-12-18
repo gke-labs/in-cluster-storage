@@ -29,6 +29,7 @@ import (
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	walpb "github.com/gke-labs/in-cluster-storage/pkg/api/wal/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller/controllertest"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer/buffertest"
 	walclient "github.com/gke-labs/in-cluster-storage/pkg/wal/client"
 	"github.com/hanwen/go-fuse/v2/fuse"
@@ -189,6 +190,7 @@ func TestFsyncDir_BarrierModeRenameSurvivesControllerCrash(t *testing.T) {
 		t.Cleanup(func() { gatedClient.setHold(false) })
 
 		server1, closeServer1 := newDurabilityController(t, backend, bufferTest, gatedClient, pb.MetadataDurability_BARRIER)
+		controllertest.MustCreateVolume(t, server1, volumeID)
 		client1, stopTransport1 := dialController(t, server1)
 		objectFS := NewObjectFS(client1, volumeID, pb.WriteMode_FSYNC, NewNodeCache(1024*1024))
 
@@ -291,11 +293,11 @@ func TestFsyncDir_BarrierModeRenameSurvivesControllerCrash(t *testing.T) {
 }
 
 func TestFsyncDir_SendsRequestAndReturnsControllerStatus(t *testing.T) {
-	client, cleanup := createTestClient(t)
+	const volumeID = "vol-fsyncdir-rpc"
+	client, cleanup := createTestClient(t, volumeID)
 	defer cleanup()
 
 	recordingClient := &recordingControllerClient{ObjectFSControllerClient: client}
-	const volumeID = "vol-fsyncdir-rpc"
 	objectFS := NewObjectFS(recordingClient, volumeID, pb.WriteMode_FSYNC, NewNodeCache(1024*1024))
 
 	var directoryOut fuse.EntryOut
@@ -323,6 +325,7 @@ func TestFsyncDir_PerOperationModeReturnsPromptly(t *testing.T) {
 	t.Cleanup(func() { gatedClient.setHold(false) })
 
 	server, _ := newDurabilityController(t, backend, bufferTest, gatedClient, pb.MetadataDurability_OPERATION)
+	controllertest.MustCreateVolume(t, server, "vol-fsyncdir-operation")
 	client, _ := dialController(t, server)
 	objectFS := NewObjectFS(client, "vol-fsyncdir-operation", pb.WriteMode_FSYNC, NewNodeCache(1024*1024))
 

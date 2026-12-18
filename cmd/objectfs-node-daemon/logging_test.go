@@ -152,6 +152,7 @@ func TestNodeDaemon_FuseMountContext_LoggerHasVolumeAndTarget(t *testing.T) {
 
 	server := controllertest.NewTestServer(nil)
 	volumeID := "test-fuse-logging-vol"
+	controllertest.MustCreateVolume(t, server, volumeID)
 
 	listener := bufconn.Listen(1024 * 1024)
 	grpcServer := grpc.NewServer()
@@ -294,6 +295,7 @@ func TestNodeDaemon_ExclusiveLocalLogging(t *testing.T) {
 	ctx := scoped.WithLog(t.Context(), rootLogger.WithValues("volume", csiHandle))
 
 	server := controllertest.NewTestServer(nil)
+	controllertest.MustCreateVolume(t, server, objectFSVolumeID)
 	listener := bufconn.Listen(1024 * 1024)
 	grpcServer := grpc.NewServer()
 	pb.RegisterObjectFSControllerServer(grpcServer, server)
@@ -413,6 +415,7 @@ func TestNodeDaemon_MaterialiseLogging(t *testing.T) {
 	ctx := scoped.WithLog(t.Context(), rootLogger.WithValues("volume", csiHandle))
 
 	server := controllertest.NewTestServer(nil)
+	controllertest.MustCreateVolume(t, server, objectFSVolumeID)
 	listener := bufconn.Listen(1024 * 1024)
 	grpcServer := grpc.NewServer()
 	pb.RegisterObjectFSControllerServer(grpcServer, server)
@@ -575,6 +578,7 @@ func TestNodeDaemon_FUSELogging(t *testing.T) {
 	ctx := scoped.WithLog(t.Context(), rootLogger.WithValues("volume", csiHandle))
 
 	server := controllertest.NewTestServer(nil)
+	controllertest.MustCreateVolume(t, server, objectFSVolumeID)
 	listener := bufconn.Listen(1024 * 1024)
 	grpcServer := grpc.NewServer()
 	pb.RegisterObjectFSControllerServer(grpcServer, server)

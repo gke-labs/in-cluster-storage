@@ -24,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/container-storage-interface/spec/lib/go/csi"
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/errutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
@@ -39,13 +40,13 @@ type options struct {
 	insecure      bool
 }
 
-func dialServer(ctx context.Context, opts *options) (pb.ObjectFSControllerClient, io.Closer, error) {
+func dialConn(ctx context.Context, opts *options) (*grpc.ClientConn, error) {
 	addr := opts.serverAddr
 	if addr == "" {
 		addr = os.Getenv("OBJECTFS_SERVER")
 	}
 	if addr == "" {
-		return nil, nil, fmt.Errorf("--server is required")
+		return nil, fmt.Errorf("--server is required")
 	}
 
 	target := addr
@@ -67,22 +68,30 @@ func dialServer(ctx context.Context, opts *options) (pb.ObjectFSControllerClient
 			}
 		}
 		if certDir == "" {
-			return nil, nil, fmt.Errorf("client certificate directory is required; set --client-cert-dir, OBJECTFS_CLIENT_CERT_DIR, or pass --insecure for local dev")
+			return nil, fmt.Errorf("client certificate directory is required; set --client-cert-dir, OBJECTFS_CLIENT_CERT_DIR, or pass --insecure for local dev")
 		}
 		if !grpcutil.DirExists(certDir) {
-			return nil, nil, fmt.Errorf("client certificate directory %s does not exist; pass --insecure for plaintext local dev", certDir)
+			return nil, fmt.Errorf("client certificate directory %s does not exist; pass --insecure for plaintext local dev", certDir)
 		}
 
 		tlsCreds, err := grpcutil.NewClientTLSFromDir(ctx, certDir)
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to load client TLS credentials from %s: %w", certDir, err)
+			return nil, fmt.Errorf("failed to load client TLS credentials from %s: %w", certDir, err)
 		}
 		dialOpts = append(dialOpts, grpc.WithTransportCredentials(tlsCreds))
 	}
 
 	conn, err := grpc.NewClient(target, grpcutil.DialOptions(dialOpts...)...)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to connect to server at %s: %w", addr, err)
+		return nil, fmt.Errorf("failed to connect to server at %s: %w", addr, err)
+	}
+	return conn, nil
+}
+
+func dialServer(ctx context.Context, opts *options) (pb.ObjectFSControllerClient, io.Closer, error) {
+	conn, err := dialConn(ctx, opts)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	client := pb.NewObjectFSControllerClient(conn)
@@ -327,12 +336,53 @@ func newVolumesCommand(opts *options) *cobra.Command {
 		Short:   "Manage volumes in the store",
 	}
 
+	volumesCmd.AddCommand(newVolumesCreateCommand(opts))
 	volumesCmd.AddCommand(newVolumesListCommand(opts))
 	volumesCmd.AddCommand(newVolumesDescribeCommand(opts))
 	volumesCmd.AddCommand(newVolumesRepairCommand(opts))
 	volumesCmd.AddCommand(newVolumesDeleteCommand(opts))
 
 	return volumesCmd
+}
+
+func newVolumesCreateCommand(opts *options) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "create <volume>",
+		Short: "Create a volume",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			volumeID := args[0]
+			conn, err := dialConn(cmd.Context(), opts)
+			if err != nil {
+				return err
+			}
+			defer errutil.CloseAndLog(conn, "server connection")
+
+			csiClient := csi.NewControllerClient(conn)
+			_, err = csiClient.CreateVolume(cmd.Context(), &csi.CreateVolumeRequest{
+				Name: volumeID,
+				VolumeCapabilities: []*csi.VolumeCapability{
+					{
+						AccessType: &csi.VolumeCapability_Mount{
+							Mount: &csi.VolumeCapability_MountVolume{},
+						},
+						AccessMode: &csi.VolumeCapability_AccessMode{
+							Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER,
+						},
+					},
+				},
+			})
+			if err != nil {
+				return fmt.Errorf("failed to create volume %s: %w", volumeID, err)
+			}
+
+			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "Created volume %s\n", volumeID); err != nil {
+				return fmt.Errorf("failed writing to output: %w", err)
+			}
+			return nil
+		},
+	}
+	return cmd
 }
 
 func newVolumesDeleteCommand(opts *options) *cobra.Command {

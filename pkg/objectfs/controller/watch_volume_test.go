@@ -106,6 +106,7 @@ func TestWatchVolume_BookmarkGuaranteesSubscription(t *testing.T) {
 	ctx := t.Context()
 	server := NewTestServer(t, NewMemoryBackend())
 	volumeID := "test-watch-bookmark-vol"
+	mustCreateVolume(t, server, volumeID)
 
 	var bookmarkSent bool
 	var subscriberCountAtSend int
@@ -145,10 +146,17 @@ func TestWatchVolume_BookmarkWaitsForSubscribeGate(t *testing.T) {
 	volumeID := "test-watch-gate-vol"
 	targetStreamID := StreamIDForVolume(volumeID).String()
 
+	rawBackend := NewMemoryBackend()
+	setupServer := NewTestServer(t, rawBackend)
+	mustCreateVolume(t, setupServer, volumeID)
+	if err := setupServer.Close(); err != nil {
+		t.Fatalf("setupServer.Close failed: %v", err)
+	}
+
 	gate := make(chan struct{})
 	enteredGate := make(chan struct{})
 	backend := &watchGateBackend{
-		ObjectStorageBackend: NewMemoryBackend(),
+		ObjectStorageBackend: rawBackend,
 		targetStreamID:       targetStreamID,
 		gate:                 gate,
 		enteredGate:          enteredGate,
@@ -242,10 +250,7 @@ func TestWatchVolume_ConsistencyModeMismatch_SurfacesStatusError(t *testing.T) {
 	client := newWatchTestClient(t, server)
 	volumeID := "test-watch-mismatch-vol"
 
-	volume, err := server.getOrCreateVolume(t.Context(), volumeID)
-	if err != nil {
-		t.Fatalf("getOrCreateVolume failed: %v", err)
-	}
+	volume := mustCreateVolume(t, server, volumeID)
 	volume.SetConsistencyMode(pb.ConsistencyMode_CLOSE_TO_OPEN)
 
 	watchCtx, cancelWatch := context.WithTimeout(ctx, 30*time.Second)
@@ -277,6 +282,7 @@ func TestWatchVolume_GracefulStopReachesShutdown(t *testing.T) {
 	backend := NewMemoryBackend()
 	server := NewTestServer(t, backend)
 	volumeID := "test-watch-shutdown-vol"
+	mustCreateVolume(t, server, volumeID)
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -392,6 +398,7 @@ func TestCheckpoint_DeliveredToLateWatcher(t *testing.T) {
 	server := NewTestServer(t, NewMemoryBackend())
 	client := newWatchTestClient(t, server)
 	volumeID := "test-checkpoint-late-watcher-vol"
+	mustCreateVolume(t, server, volumeID)
 
 	checkpointCtx, cancelCheckpoint := context.WithTimeout(ctx, 10*time.Second)
 	defer cancelCheckpoint()

@@ -831,6 +831,11 @@ func (s *Server) getOrCreateVolume(ctx context.Context, volumeID string) (*Volum
 	return volume, nil
 }
 
+// CreateVolume explicitly creates the volume for volumeID (or returns it if it already exists).
+func (s *Server) CreateVolume(ctx context.Context, volumeID string) (*Volume, error) {
+	return s.getOrCreateVolume(ctx, volumeID)
+}
+
 // Start starts background loops tied to ctx lifecycle. Callers must call Server.Start
 // to enable the staging drain loop, local pack cache evictor loop, and startup
 // background blob index refresh.

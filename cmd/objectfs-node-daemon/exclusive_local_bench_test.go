@@ -27,6 +27,7 @@ import (
 	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller/controllertest"
 	objectfuse "github.com/gke-labs/in-cluster-storage/pkg/objectfs/fuse"
 	gofuse "github.com/hanwen/go-fuse/v2/fuse"
@@ -35,7 +36,7 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 )
 
-func setupTestControllerClient(t testing.TB) (pb.ObjectFSControllerClient, func()) {
+func setupTestControllerClient(t testing.TB) (pb.ObjectFSControllerClient, *controller.Server, func()) {
 	t.Helper()
 	server := controllertest.NewTestServer(nil)
 	lis := bufconn.Listen(4 * 1024 * 1024)
@@ -58,11 +59,11 @@ func setupTestControllerClient(t testing.TB) (pb.ObjectFSControllerClient, func(
 		conn.Close()
 		grpcServer.Stop()
 	}
-	return client, cleanup
+	return client, server, cleanup
 }
 
 func BenchmarkExclusiveLocalVsFUSE(b *testing.B) {
-	client, cleanup := setupTestControllerClient(b)
+	client, server, cleanup := setupTestControllerClient(b)
 	defer cleanup()
 
 	ctx := b.Context()
@@ -78,6 +79,7 @@ func BenchmarkExclusiveLocalVsFUSE(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			volID := fmt.Sprintf("bench-wt-fuse-%d-%d", time.Now().UnixNano(), i)
+			controllertest.MustCreateVolume(b, server, volID)
 			nodeCache := objectfuse.NewNodeCache(32 * 1024 * 1024)
 			rawFS := objectfuse.NewObjectFSWithTimeouts(client, volID, pb.WriteMode_FSYNC, nodeCache, 30*time.Second, 10*time.Minute)
 
@@ -135,6 +137,7 @@ func BenchmarkExclusiveLocalVsFUSE(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			volID := fmt.Sprintf("bench-wt-excl-%d-%d", time.Now().UnixNano(), i)
+			controllertest.MustCreateVolume(b, server, volID)
 			tmpDir := b.TempDir()
 			lowerDir := filepath.Join(tmpDir, "lower")
 			upperDir := filepath.Join(tmpDir, "upper")
@@ -175,6 +178,7 @@ func BenchmarkExclusiveLocalVsFUSE(b *testing.B) {
 		b.ResetTimer()
 		for it := 0; it < b.N; it++ {
 			volID := fmt.Sprintf("bench-untar-fuse-%d-%d", time.Now().UnixNano(), it)
+			controllertest.MustCreateVolume(b, server, volID)
 			nodeCache := objectfuse.NewNodeCache(32 * 1024 * 1024)
 			rawFS := objectfuse.NewObjectFSWithTimeouts(client, volID, pb.WriteMode_FSYNC, nodeCache, 30*time.Second, 10*time.Minute)
 
@@ -227,6 +231,7 @@ func BenchmarkExclusiveLocalVsFUSE(b *testing.B) {
 		b.ResetTimer()
 		for it := 0; it < b.N; it++ {
 			volID := fmt.Sprintf("bench-untar-excl-%d-%d", time.Now().UnixNano(), it)
+			controllertest.MustCreateVolume(b, server, volID)
 			tmpDir := b.TempDir()
 			lowerDir := filepath.Join(tmpDir, "lower")
 			upperDir := filepath.Join(tmpDir, "upper")

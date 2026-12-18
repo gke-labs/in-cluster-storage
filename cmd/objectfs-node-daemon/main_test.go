@@ -30,6 +30,7 @@ import (
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller/controllertest"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/fuseholder"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/volumemode"
@@ -66,6 +67,11 @@ func TestParseEndpoint(t *testing.T) {
 }
 
 func setupTestDriver(t *testing.T) *objectFSDriver {
+	driver, _ := setupTestDriverWithServer(t)
+	return driver
+}
+
+func setupTestDriverWithServer(t *testing.T) (*objectFSDriver, *controller.Server) {
 	ctx := t.Context()
 	server := controllertest.NewTestServer(nil)
 	listener := bufconn.Listen(1024 * 1024)
@@ -101,7 +107,7 @@ func setupTestDriver(t *testing.T) *objectFSDriver {
 		}
 	})
 	driver.client = pb.NewObjectFSControllerClient(connection)
-	return driver
+	return driver, server
 }
 
 func newFakeMountSocketPair(t *testing.T) (int, int) {
@@ -155,8 +161,9 @@ func TestPluginInfo(t *testing.T) {
 
 func TestNodeGetVolumeStats(t *testing.T) {
 	ctx := t.Context()
-	driver := setupTestDriver(t)
+	driver, server := setupTestDriverWithServer(t)
 	volumeID := "test-csi-stats-vol"
+	controllertest.MustCreateVolume(t, server, volumeID)
 
 	resp, err := driver.NodeGetVolumeStats(ctx, &csi.NodeGetVolumeStatsRequest{
 		VolumeId: volumeID,
@@ -359,8 +366,9 @@ func (f *fakeHolderClient) Close() error {
 
 func TestNodePublishAndUnpublishVolume_WithHolderClient(t *testing.T) {
 	ctx := t.Context()
-	driver := setupTestDriver(t)
+	driver, server := setupTestDriverWithServer(t)
 	volumeID := "test-fuse-publish-vol"
+	controllertest.MustCreateVolume(t, server, volumeID)
 
 	mountDescriptor, peerDescriptor := newFakeMountSocketPair(t)
 	fakeHolder := &fakeHolderClient{
@@ -420,7 +428,9 @@ func TestNodePublishAndUnpublishVolume_WithHolderClient(t *testing.T) {
 
 func TestNodePublishVolume_SurvivesHolderRestart(t *testing.T) {
 	ctx := t.Context()
-	driver := setupTestDriver(t)
+	driver, server := setupTestDriverWithServer(t)
+	controllertest.MustCreateVolume(t, server, "vol-1")
+	controllertest.MustCreateVolume(t, server, "vol-2")
 
 	callCount := 0
 	driver.dialHolder = func(socketPath string) (fuseHolderClient, error) {

@@ -88,6 +88,7 @@ func TestUntarPackCounts(t *testing.T) {
 
 		client := pb.NewObjectFSControllerClient(conn)
 		volID := fmt.Sprintf("vol-untar-bench-%d", time.Now().UnixNano())
+		controllertest.MustCreateVolume(t, server, volID)
 		cache := NewNodeCache(128 * 1024 * 1024)
 		rawFS := NewObjectFS(client, volID, pb.WriteMode_FSYNC, cache)
 		rawFS.StartBackgroundSync(ctx)

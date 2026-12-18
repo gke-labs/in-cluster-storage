@@ -33,6 +33,7 @@ import (
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller/controllertest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -43,6 +44,7 @@ import (
 
 type retryFaultControllerServer struct {
 	pb.ObjectFSControllerServer
+	Server *controller.Server
 
 	mu                sync.Mutex
 	remainingFailures map[string]int
@@ -51,9 +53,10 @@ type retryFaultControllerServer struct {
 	applied           map[string]int
 }
 
-func newRetryFaultControllerServer(delegate pb.ObjectFSControllerServer) *retryFaultControllerServer {
+func newRetryFaultControllerServer(delegate *controller.Server) *retryFaultControllerServer {
 	return &retryFaultControllerServer{
 		ObjectFSControllerServer: delegate,
+		Server:                   delegate,
 		remainingFailures:        make(map[string]int),
 		failForever:              make(map[string]bool),
 		attempts:                 make(map[string]int),
@@ -185,6 +188,7 @@ func TestReplayOperations_RetriesUnavailable(t *testing.T) {
 	ctx := t.Context()
 	client, wrapper := startRetryFaultController(t)
 	volumeID := "vol-retry-replay"
+	controllertest.MustCreateVolume(t, wrapper.Server, volumeID)
 
 	wrapper.setFailFirst("CreateFile", 1)
 	wrapper.setFailFirst("Fsync", 1)
@@ -246,6 +250,7 @@ func TestExclusiveLocal_RetriesUnavailable(t *testing.T) {
 	ctx := t.Context()
 	client, wrapper := startRetryFaultController(t)
 	volumeID := "vol-retry-exclusive"
+	controllertest.MustCreateVolume(t, wrapper.Server, volumeID)
 	targetPath := filepath.Join(t.TempDir(), "target")
 	cacheDir := t.TempDir()
 	volumeDir := filepath.Join(cacheDir, volumeID)
@@ -364,6 +369,7 @@ func TestStartExclusiveLocalSync_PeriodicCheckpointBoundedOnUnavailable(t *testi
 	wrapper.setFailForever("CreateFile")
 
 	volumeID := "vol-periodic-bounded"
+	controllertest.MustCreateVolume(t, wrapper.Server, volumeID)
 	volumeDir := filepath.Join(t.TempDir(), volumeID)
 	lowerDir := filepath.Join(volumeDir, "lower")
 	upperDir := filepath.Join(volumeDir, "upper")
