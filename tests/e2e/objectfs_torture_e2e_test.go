@@ -987,7 +987,7 @@ func TestObjectFSTortureE2E(t *testing.T) {
 
 	t.Logf("================================================================================")
 	t.Logf("ObjectFS Torture Test: duration=%v, K=%d/node, masterSeed=%d", duration, kPerNode, masterSeed)
-	t.Logf("Disruptions active: controller kill (~90s), wal-buffer kill (~120s), controller outage, object store outage (~240s), snapshot, pack compaction (~180s)")
+	t.Logf("Disruptions active: controller kill (~90s), wal-buffer kill (~120s), controller outage, object store outage with wal-buffer restart (~240s), snapshot, pack compaction (~180s)")
 	t.Logf("Deferred disruptions: node daemon restart pending #132 (FUSE fd handoff)")
 	t.Logf("================================================================================")
 
@@ -1649,11 +1649,13 @@ disruptionLoop:
 				continue
 			}
 
-			// Disruption 4: Object store outage (fakes3 503).
+			// Disruption 4: Object store outage (fakes3 503) with a stream server
+			// restart inside it.
 			// Checked before the higher-frequency controller/wal-buffer kills so they
 			// cannot starve this rarer disruption.
 			// Counts as an outage window for the hang detector because in-flight
-			// Fsync and read/punch RPCs pause until the object store recovers.
+			// Fsync and read/punch RPCs pause until the object store and stream
+			// server recover.
 			if now.After(nextObjectStoreOutage) && time.Until(runDeadline) > objectStoreOutageDuration+30*time.Second {
 				t.Logf("[%s] DISRUPTION: Starting %v object store outage via fakes3 (starting outage window)", time.Now().Format("15:04:05"), objectStoreOutageDuration)
 				tracker.StartOutage()
@@ -1663,18 +1665,58 @@ disruptionLoop:
 					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
 					t.Fatalf("Failed to start fakes3 outage: %v (out: %s)", err, strings.TrimSpace(out))
 				}
+				outageEnd := time.Now().Add(objectStoreOutageDuration)
 				t.Logf("[%s] DISRUPTION: fakes3 outage active (remaining: %s)", time.Now().Format("15:04:05"), strings.TrimSpace(out))
 
-				outageTimer := time.NewTimer(objectStoreOutageDuration)
+				// Wait ~1/3 into the outage so local-only WAL records accumulate while
+				// still leaving time for kubelet teardown and data-dir lock handoff so
+				// the replacement wal-buffer-0 starts while fakes3 is still returning 503.
+				killDelay := objectStoreOutageDuration / 3
+				killTimer := time.NewTimer(killDelay)
 				select {
 				case <-testCtx.Done():
-					outageTimer.Stop()
+					killTimer.Stop()
 					break disruptionLoop
-				case <-outageTimer.C:
+				case <-killTimer.C:
 				}
-				t.Logf("[%s] DISRUPTION: Object store outage ended; waiting for fsync recovery probe", time.Now().Format("15:04:05"))
 
-				recoveryDuration, err := waitForFsyncRecovery(testCtx, t, h, pod1Name, 2*time.Minute)
+				saveStreamServer("before-kill-during-object-store-outage")
+				sessionsBeforeKill := countControllerReplicationSessions(h)
+				streamCount = countDistinctControllerReplicationStreams(h)
+				oldWalUID := getPodUID("wal-buffer-0", "default")
+				checkContainers("before wal-buffer kill during object store outage")
+				t.Logf("[%s] DISRUPTION: Force-killing wal-buffer-0 during object store outage (~%v remaining)",
+					time.Now().Format("15:04:05"), time.Until(outageEnd).Round(time.Millisecond))
+				h.RunCommand("kubectl", "delete", "pod", "wal-buffer-0", "-n", "default", "--force", "--grace-period=0")
+
+				// Per #793/#847, wal-buffer retries startup with back-off while the
+				// object store is unavailable and serves nothing until the store
+				// recovers, so let the outage end before waiting for readiness.
+				if remaining := time.Until(outageEnd); remaining > 0 {
+					remainingTimer := time.NewTimer(remaining)
+					select {
+					case <-testCtx.Done():
+						remainingTimer.Stop()
+						break disruptionLoop
+					case <-remainingTimer.C:
+					}
+				}
+				t.Logf("[%s] DISRUPTION: Object store outage ended; waiting for wal-buffer-0 and fsync recovery", time.Now().Format("15:04:05"))
+
+				recoveryStart := time.Now()
+				if err := waitForNewPodReady(t, h, "wal-buffer-0", "default", oldWalUID, 2*time.Minute); err != nil {
+					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
+					t.Fatalf("WAL Buffer failed to recover after kill during object store outage: %v", err)
+				}
+				if err := h.WaitForStatefulSet("wal-buffer", "default", 2*time.Minute); err != nil {
+					dumpAllDiagnosticLogs(t, h, pod1Name, pod2Name)
+					t.Fatalf("WAL Buffer failed to recover after kill during object store outage: %v", err)
+				}
+				recordKill("wal-buffer-0", "wal-buffer")
+				checkContainers("after wal-buffer recovery from object store outage")
+				waitForControllerReplicationSessionIncrease(t, h, sessionsBeforeKill, streamCount, 2*time.Minute)
+
+				probeDuration, err := waitForFsyncRecovery(testCtx, t, h, pod1Name, 2*time.Minute)
 				if err != nil {
 					if testCtx.Err() != nil {
 						break disruptionLoop
@@ -1683,7 +1725,8 @@ disruptionLoop:
 					t.Fatalf("Fsync recovery probe failed after object store outage: %v", err)
 				}
 				tracker.EndOutage(5 * time.Second)
-				t.Logf("[%s] DISRUPTION: Object store outage recovered in %v (fsync probe succeeded; 5s recovery window bounded)", time.Now().Format("15:04:05"), recoveryDuration.Round(time.Millisecond))
+				t.Logf("[%s] DISRUPTION: Object store outage (with wal-buffer-0 restart) recovered in %v (fsync probe %v; 5s recovery window bounded)",
+					time.Now().Format("15:04:05"), time.Since(recoveryStart).Round(time.Millisecond), probeDuration.Round(time.Millisecond))
 
 				nextObjectStoreOutage = time.Now().Add(objectStoreOutageInterval)
 				continue

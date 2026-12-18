@@ -36,7 +36,7 @@ Three concurrent workloads run for a configurable duration (default: 10 minutes 
 During the run, the test executes timed disruptions:
 - **Controller Kill:** Force-kills `objectfs-controller-0` every ~90 seconds.
 - **WAL Buffer Kill:** Force-kills `wal-buffer-0` every ~120 seconds (offset from controller kills).
-- **Controller & Object Store Outages:** Scales `objectfs-controller` to 0 replicas for 10 seconds once per run and injects 15-second `fakes3` outages, staying within the 30-second RPC timeout so `fsx` survives both as pauses.
+- **Controller & Object Store Outages:** Scales `objectfs-controller` to 0 replicas for 10 seconds once per run and injects 15-second `fakes3` outages with a forced `wal-buffer-0` kill during each outage, staying within the 30-second RPC timeout so `fsx` survives both as pauses.
 - **Mid-Run Snapshot:** Creates an online snapshot (`objectfsctl snapshots create`) midway through the workload.
 - **Node Daemon Restart:** Deferred pending #132 (FUSE fd handoff is required for existing mounts to survive daemon restarts).
 - **Watch Stream Kill:** Evaluated; watch streams share the primary gRPC port (50051) with controller RPCs, so stream-only disruption is skipped.
