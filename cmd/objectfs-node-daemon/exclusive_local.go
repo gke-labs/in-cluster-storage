@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -32,6 +33,9 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/errutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
+	"go.opentelemetry.io/otel/attribute"
+	otelcodes "go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -42,9 +46,50 @@ import (
 const requestedCheckpointTimeout = 60 * time.Second
 
 const (
-	checkpointIntervalFile = "checkpoint_interval"
-	targetPathFile         = "target_path"
+	checkpointIntervalFile      = "checkpoint_interval"
+	targetPathFile              = "target_path"
+	holdLostMarkerFile          = "hold_lost"
+	spanExclusiveLocalUnpublish = "objectfs.node_daemon.exclusive_local.unpublish"
+	attributeVolume             = "objectfs.volume"
+	attributePreservedPath      = "objectfs.exclusive_local.preserved_path"
 )
+
+func writeHoldLostMarker(ctx context.Context, volumeDirectory string, holdError error) {
+	markerPath := filepath.Join(volumeDirectory, holdLostMarkerFile)
+	if err := os.WriteFile(markerPath, []byte(holdError.Error()), 0644); err != nil {
+		scoped.Error(ctx, err, "failed to write hold-lost marker", "path", markerPath)
+	}
+}
+
+func readHoldLostMarker(volumeDirectory string) (string, bool, error) {
+	data, err := os.ReadFile(filepath.Join(volumeDirectory, holdLostMarkerFile))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	reason := strings.TrimSpace(string(data))
+	if reason == "" {
+		reason = "exclusive hold lost to another node"
+	}
+	return reason, true, nil
+}
+
+func moveAsideLostVolumeDirectory(volumeDirectory string) (string, error) {
+	asideDirectory := fmt.Sprintf("%s.lost-%s", volumeDirectory, time.Now().UTC().Format("20060102T150405.000000000Z"))
+	if err := os.Rename(volumeDirectory, asideDirectory); err != nil {
+		if os.IsNotExist(err) {
+			return "", nil
+		}
+		return "", err
+	}
+	upperAside := filepath.Join(asideDirectory, "upper")
+	if fileInfo, err := os.Stat(upperAside); err == nil && fileInfo.IsDir() {
+		return upperAside, nil
+	}
+	return asideDirectory, nil
+}
 
 func isExclusiveLocalDir(volumeDir string) bool {
 	if fi, err := os.Stat(filepath.Join(volumeDir, "upper")); err == nil && fi.IsDir() {
@@ -227,8 +272,16 @@ func (d *objectFSDriver) publishExclusiveLocal(ctx context.Context, req *csi.Nod
 		}
 	}()
 
-	// Check if a previous session left an uncommitted upper layer (e.g. from a failed checkpoint)
-	if hasLeftover, err := isUpperNonEmpty(upperPath); err != nil {
+	// Check if a previous session lost its exclusive hold or left an uncommitted upper layer.
+	if reason, lost, err := readHoldLostMarker(volumeDir); err != nil {
+		return nil, fmt.Errorf("failed to check hold-lost marker in %s: %w", volumeDir, err)
+	} else if lost {
+		preservedPath, moveError := moveAsideLostVolumeDirectory(volumeDir)
+		if moveError != nil {
+			return nil, fmt.Errorf("failed to move aside lost volume directory %s: %w", volumeDir, moveError)
+		}
+		scoped.Error(ctx, errors.New(reason), "previous session lost exclusive hold; moved local volume directory aside instead of replaying", "path", preservedPath)
+	} else if hasLeftover, err := isUpperNonEmpty(upperPath); err != nil {
 		return nil, fmt.Errorf("failed to inspect upper directory at %s: %w", upperPath, err)
 	} else if hasLeftover {
 		log.Info("found non-empty upper directory from previous uncommitted session, replaying checkpoint first", "path", upperPath)
@@ -406,6 +459,13 @@ func (d *objectFSDriver) readoptExclusiveLocalMounts(ctx context.Context) (err e
 		if readTrimmedFile(ctx, filepath.Join(volumeDir, "mode")) != "exclusive-local" {
 			continue
 		}
+		if reason, lost, markerError := readHoldLostMarker(volumeDir); markerError != nil {
+			scoped.Log(ctx).Error(markerError, "failed to check hold-lost marker during re-adoption; skipping mount", "volume", volumeID, "path", volumeDir)
+			continue
+		} else if lost {
+			scoped.Log(ctx).Info("skipping re-adoption of exclusive-local mount: hold previously lost to another node", "volume", volumeID, "path", volumeDir, "reason", reason)
+			continue
+		}
 		targetPath := readTrimmedFile(ctx, filepath.Join(volumeDir, targetPathFile))
 		if targetPath == "" {
 			continue
@@ -468,6 +528,7 @@ func (d *objectFSDriver) startExclusiveLocalSync(
 	if mountID == "" {
 		mountID = filepath.Join(volumeDir, "mount")
 	}
+	ctx, cancelSync := context.WithCancel(ctx)
 	var cpMu sync.Mutex
 	manifestPath := filepath.Join(volumeDir, "checkpoint.json")
 
@@ -491,6 +552,11 @@ func (d *objectFSDriver) startExclusiveLocalSync(
 
 		if checkpointCtx.Err() != nil {
 			return 0, checkpointCtx.Err()
+		}
+		if reason, lost, err := readHoldLostMarker(volumeDir); err != nil {
+			return 0, fmt.Errorf("check hold-lost marker: %w", err)
+		} else if lost {
+			return 0, errors.New(reason)
 		}
 
 		commitSeq, err := ReplayOperations(checkpointCtx, client, volumeID, opList)
@@ -542,6 +608,7 @@ func (d *objectFSDriver) startExclusiveLocalSync(
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer cancelSync()
 		for {
 			select {
 			case <-ctx.Done():
@@ -628,12 +695,13 @@ func (d *objectFSDriver) startExclusiveLocalSync(
 					})
 					cancel()
 					if err != nil {
-						st, ok := status.FromError(err)
-						if ok && (st.Code() == codes.FailedPrecondition || st.Code() == codes.Aborted) {
-							scoped.Log(renewCtx).Error(err, "lost exclusive hold to another node while still mounted (split hand-off)")
-						} else {
-							scoped.Log(renewCtx).Info("failed to renew exclusive hold", "err", err)
+						if status.Code(err) == codes.FailedPrecondition {
+							writeHoldLostMarker(renewCtx, volumeDir, err)
+							cancelSync()
+							scoped.Error(renewCtx, err, "lost exclusive hold to another node while still mounted; stopping checkpoints")
+							return
 						}
+						scoped.Log(renewCtx).Info("failed to renew exclusive hold", "err", err)
 					} else if resp.GetHold() != nil {
 						scoped.Log(renewCtx).V(4).Info("renewed exclusive hold",
 							"leaseExpiry", resp.GetHold().GetLeaseExpiry().AsTime().Format(time.RFC3339))
@@ -644,11 +712,57 @@ func (d *objectFSDriver) startExclusiveLocalSync(
 	}
 }
 
-func (d *objectFSDriver) unpublishExclusiveLocal(ctx context.Context, req *csi.NodeUnpublishVolumeRequest, volumeID, volumeDir string, mountInfo *activeMount) (*csi.NodeUnpublishVolumeResponse, error) {
-	log := scoped.Log(ctx).WithValues("volume", volumeID)
-	ctx = scoped.WithLog(ctx, log)
+func (d *objectFSDriver) unpublishLostHold(ctx context.Context, span trace.Span, targetPath, volumeDirectory string, mountInfo *activeMount, holdError error) (*csi.NodeUnpublishVolumeResponse, error) {
+	if mountInfo != nil {
+		if mountInfo.cancelFunc != nil {
+			mountInfo.cancelFunc()
+		}
+		if mountInfo.syncWg != nil {
+			mountInfo.syncWg.Wait()
+		}
+		if mountInfo.renewCancel != nil {
+			mountInfo.renewCancel()
+		}
+		if mountInfo.renewWg != nil {
+			mountInfo.renewWg.Wait()
+		}
+	}
+	if err := unmountTarget(ctx, targetPath); err != nil {
+		return nil, fmt.Errorf("failed to unmount overlay at %s: %w", targetPath, err)
+	}
+	preservedPath, moveError := moveAsideLostVolumeDirectory(volumeDirectory)
+	if moveError != nil {
+		scoped.Error(ctx, moveError, "failed to move aside local volume directory after hold loss", "path", volumeDirectory, "holdError", holdError.Error())
+		if _, lost, markerError := readHoldLostMarker(volumeDirectory); markerError != nil || !lost {
+			return nil, fmt.Errorf("failed to move aside lost volume directory %s: %w", volumeDirectory, errors.Join(moveError, markerError))
+		}
+		span.SetStatus(otelcodes.Error, holdError.Error())
+		return &csi.NodeUnpublishVolumeResponse{}, nil
+	}
+	if preservedPath != "" {
+		span.SetAttributes(attribute.String(attributePreservedPath, preservedPath))
+		scoped.Error(ctx, holdError, "exclusive hold lost to another node; skipped final checkpoint and kept local upper layer aside", "path", preservedPath)
+	} else {
+		scoped.Error(ctx, holdError, "exclusive hold lost to another node; skipped final checkpoint")
+	}
+	span.SetStatus(otelcodes.Error, holdError.Error())
+	return &csi.NodeUnpublishVolumeResponse{}, nil
+}
+
+func (d *objectFSDriver) unpublishExclusiveLocal(ctx context.Context, req *csi.NodeUnpublishVolumeRequest, volumeID, volumeDir string, mountInfo *activeMount) (response *csi.NodeUnpublishVolumeResponse, err error) {
+	ctx = scoped.WithLog(ctx, scoped.Log(ctx).WithValues("volume", volumeID))
+	ctx, span := scoped.StartSpan(ctx, spanExclusiveLocalUnpublish, attribute.String(attributeVolume, volumeID))
+	defer scoped.EndSpan(span, &err)
+
+	log := scoped.Log(ctx)
 	targetPath := req.GetTargetPath()
 	log.Info("unpublishing ObjectFS exclusive-local volume", "target", targetPath)
+
+	if reason, lost, markerError := readHoldLostMarker(volumeDir); markerError != nil {
+		return nil, fmt.Errorf("failed to check hold-lost marker in %s: %w", volumeDir, markerError)
+	} else if lost {
+		return d.unpublishLostHold(ctx, span, targetPath, volumeDir, mountInfo, errors.New(reason))
+	}
 
 	lowerPath := filepath.Join(volumeDir, "lower")
 	upperPath := filepath.Join(volumeDir, "upper")
@@ -670,7 +784,7 @@ func (d *objectFSDriver) unpublishExclusiveLocal(ctx context.Context, req *csi.N
 	// it is released by a successful final checkpoint or by node death, never by time while the node is alive.
 	//
 	// Synchronously renew the hold at the top of unpublish so the lease is immediately fresh.
-	renewCtx, renewCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	renewCtx, renewCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	renewRequest := &pb.RenewExclusiveRequest{
 		VolumeId: volumeID,
 		NodeId:   d.nodeID,
@@ -679,12 +793,12 @@ func (d *objectFSDriver) unpublishExclusiveLocal(ctx context.Context, req *csi.N
 	if resp, renewErr := grpcutil.Retry(renewCtx, func(ctx context.Context) (*pb.RenewExclusiveResponse, error) {
 		return client.RenewExclusive(ctx, renewRequest)
 	}); renewErr != nil {
-		st, ok := status.FromError(renewErr)
-		if ok && (st.Code() == codes.FailedPrecondition || st.Code() == codes.Aborted) {
-			log.Error(renewErr, "lost exclusive hold to another node while unpublishing (split hand-off)")
-		} else {
-			log.Info("failed to renew exclusive hold at start of unpublish", "err", renewErr)
+		if status.Code(renewErr) == codes.FailedPrecondition {
+			renewCancel()
+			writeHoldLostMarker(ctx, volumeDir, renewErr)
+			return d.unpublishLostHold(ctx, span, targetPath, volumeDir, mountInfo, renewErr)
 		}
+		log.Info("failed to renew exclusive hold at start of unpublish", "err", renewErr)
 	} else if resp.GetHold() != nil {
 		log.V(4).Info("renewed exclusive hold for unpublish",
 			"leaseExpiry", resp.GetHold().GetLeaseExpiry().AsTime().Format(time.RFC3339))
@@ -719,6 +833,12 @@ func (d *objectFSDriver) unpublishExclusiveLocal(ctx context.Context, req *csi.N
 	if err != nil {
 		log.Error(err, "failed to scan upper layer, leaving upper layer intact")
 		return nil, fmt.Errorf("checkpoint scan failed: %w", err)
+	}
+
+	if reason, lost, markerError := readHoldLostMarker(volumeDir); markerError != nil {
+		return nil, fmt.Errorf("failed to check hold-lost marker in %s: %w", volumeDir, markerError)
+	} else if lost {
+		return d.unpublishLostHold(ctx, span, targetPath, volumeDir, mountInfo, errors.New(reason))
 	}
 
 	// 5. Connect to controller and replay operations (commits final unmount checkpoint)

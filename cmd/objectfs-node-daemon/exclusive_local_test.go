@@ -1876,3 +1876,54 @@ func TestMaterialiseVolume_SpecialBits(t *testing.T) {
 		}
 	}
 }
+
+func TestExclusiveLocal_HoldLostStopsCheckpointsAndKeepsUpperAside(t *testing.T) {
+	ctx := t.Context()
+	driver := setupTestDriver(t)
+	driver.nodeID = "node-1"
+	client := driver.client
+
+	const volumeID = "vol-hold-lost"
+	volumeDirectory := filepath.Join(driver.cacheDir, volumeID)
+	lowerDirectory := filepath.Join(volumeDirectory, "lower")
+	upperDirectory := filepath.Join(volumeDirectory, "upper")
+	if err := os.MkdirAll(lowerDirectory, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(upperDirectory, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(upperDirectory, "stale.txt"), []byte("stale local data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.AcquireExclusive(ctx, &pb.AcquireExclusiveRequest{
+		VolumeId: volumeID,
+		NodeId:   "node-2",
+		MountId:  "/mnt/node-2",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	targetPath := filepath.Join(t.TempDir(), "target")
+	if _, err := driver.unpublishExclusiveLocal(ctx, &csi.NodeUnpublishVolumeRequest{
+		VolumeId:   volumeID,
+		TargetPath: targetPath,
+	}, volumeID, volumeDirectory, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	if lookup, err := client.Lookup(ctx, &pb.LookupRequest{VolumeId: volumeID, ParentInode: 1, Name: "stale.txt"}); err != nil || lookup.GetError() == 0 {
+		t.Fatalf("expected stale.txt absent on controller, got err=%v code=%d", err, lookup.GetError())
+	}
+	if _, err := os.Stat(volumeDirectory); !os.IsNotExist(err) {
+		t.Fatalf("expected original volumeDirectory moved aside, stat err=%v", err)
+	}
+	matches, err := filepath.Glob(volumeDirectory + ".lost-*")
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("expected one .lost- directory for %s, got matches=%v err=%v", volumeDirectory, matches, err)
+	}
+	data, err := os.ReadFile(filepath.Join(matches[0], "upper", "stale.txt"))
+	if err != nil || string(data) != "stale local data" {
+		t.Fatalf("expected stale.txt preserved under %s, got data=%q err=%v", matches[0], data, err)
+	}
+}
