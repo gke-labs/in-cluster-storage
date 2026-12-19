@@ -26,6 +26,7 @@ import (
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller/controllertest"
 	"github.com/hanwen/go-fuse/v2/fuse"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
@@ -85,7 +86,7 @@ func TestFUSEFsyncTracing(t *testing.T) {
 		grpc.StatsHandler(otelgrpc.NewServerHandler(otelgrpc.WithMeterProvider(noop.NewMeterProvider()))),
 		grpc.UnaryInterceptor(grpcutil.UnaryServerInterceptor()),
 	)
-	wrapper := newRetryFaultControllerServer(controllertest.NewTestServer(nil))
+	wrapper := newRetryFaultControllerServer(controllertest.NewTestServer(controller.NewMemoryBackend()))
 	pb.RegisterObjectFSControllerServer(grpcServer, wrapper)
 
 	serveDone := make(chan error, 1)

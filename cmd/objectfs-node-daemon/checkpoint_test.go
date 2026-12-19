@@ -29,6 +29,7 @@ import (
 	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller/controllertest"
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc"
@@ -43,7 +44,7 @@ import (
 // lower/ and upper/ are never mutated or deleted by the daemon while mounted.
 func TestCheckpointAppendPrefixAndRest(t *testing.T) {
 	ctx := t.Context()
-	server := controllertest.NewTestServer(nil)
+	server := controllertest.NewTestServer(controller.NewMemoryBackend())
 	volumeID := "test-append-prefix-vol"
 
 	lis := bufconn.Listen(1024 * 1024)
@@ -259,7 +260,7 @@ func TestScanUpperLayer_ConcurrencyToleratesDeletedFile(t *testing.T) {
 // receives EVENT_CHECKPOINT_REQUEST with requestID, executes the commit, and acknowledges via AckCheckpoint.
 func TestStartExclusiveLocalSync_ExplicitTrigger(t *testing.T) {
 	ctx := t.Context()
-	server := controllertest.NewTestServer(nil)
+	server := controllertest.NewTestServer(controller.NewMemoryBackend())
 	volumeID := "test-sync-explicit-vol"
 
 	lis := bufconn.Listen(1024 * 1024)
@@ -343,7 +344,7 @@ func TestStartExclusiveLocalSync_IntervalTrigger(t *testing.T) {
 	daemonCtx, daemonCancel := context.WithCancel(ctx)
 	defer daemonCancel()
 
-	server := controllertest.NewTestServer(nil)
+	server := controllertest.NewTestServer(controller.NewMemoryBackend())
 	volumeID := "test-sync-interval-vol"
 
 	lis := bufconn.Listen(1024 * 1024)
@@ -910,7 +911,7 @@ func (c *recordingCreateClient) CreateFile(ctx context.Context, request *pb.Crea
 
 func TestReplayOperations_CreateUnlinkDeletesInode(t *testing.T) {
 	ctx := t.Context()
-	server := controllertest.NewTestServer(nil)
+	server := controllertest.NewTestServer(controller.NewMemoryBackend())
 	t.Cleanup(func() {
 		if err := server.Close(); err != nil {
 			t.Errorf("close server: %v", err)

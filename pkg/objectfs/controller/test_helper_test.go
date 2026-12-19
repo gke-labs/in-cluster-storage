@@ -48,20 +48,22 @@ func NewTestServer(t testing.TB, backend ObjectStorageBackend, opts ...ServerOpt
 // newTestServerWithoutCleanup constructs and starts a test Server without registering
 // server.Close in t.Cleanup, for tests that must skip Close after detecting a deadlock.
 func newTestServerWithoutCleanup(t testing.TB, backend ObjectStorageBackend, opts ...ServerOption) *Server {
+	t.Helper()
 	var server *Server
+	var err error
 	if target := InspectServerTarget(opts...); target != "" {
 		metadataDir := t.TempDir()
 		opts = append([]ServerOption{
 			WithServerWithoutFsync(),
 			WithServerMetadataDir(metadataDir),
 		}, opts...)
-		server = NewServer(backend, opts...)
+		server, err = NewServer(backend, opts...)
 	} else {
 		ctx := t.Context()
 		bt, cleanup := buffertest.Start(ctx, t, buffertest.WithBackend(backend))
-		walDir, err := os.MkdirTemp("", "controllertest-wal-*")
-		if err != nil {
-			panic(err)
+		walDir, mkErr := os.MkdirTemp("", "controllertest-wal-*")
+		if mkErr != nil {
+			panic(mkErr)
 		}
 		t.Cleanup(func() {
 			if err := os.RemoveAll(walDir); err != nil {
@@ -80,7 +82,10 @@ func newTestServerWithoutCleanup(t testing.TB, backend ObjectStorageBackend, opt
 			WithServerTestCleanup(cleanup),
 		}
 		testOpts = append(testOpts, opts...)
-		server = NewServer(backend, testOpts...)
+		server, err = NewServer(backend, testOpts...)
+	}
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
 	}
 
 	if err := server.Start(t.Context()); err != nil {

@@ -55,7 +55,7 @@ import (
 func createTestClient(t *testing.T) (pb.ObjectFSControllerClient, func()) {
 	lis := bufconn.Listen(1024 * 1024)
 	grpcServer := grpc.NewServer()
-	server := controllertest.NewTestServer(nil)
+	server := controllertest.NewTestServer(controller.NewMemoryBackend())
 	pb.RegisterObjectFSControllerServer(grpcServer, server)
 
 	go func() {
@@ -2094,7 +2094,7 @@ func TestObjectFSWaitForReadyAndRecovery(t *testing.T) {
 
 	// Now start serving the controller on the listener
 	grpcServer := grpc.NewServer()
-	ctrlServer := controllertest.NewTestServer(nil)
+	ctrlServer := controllertest.NewTestServer(controller.NewMemoryBackend())
 	pb.RegisterObjectFSControllerServer(grpcServer, ctrlServer)
 	go func() {
 		_ = grpcServer.Serve(lis)
@@ -2155,7 +2155,7 @@ func TestObjectFSServerDownReturnsEIOOnTimeout(t *testing.T) {
 func TestStartWatcherReconnectResync(t *testing.T) {
 	lis := bufconn.Listen(1024 * 1024)
 	grpcServer := grpc.NewServer()
-	ctrlServer := controllertest.NewTestServer(nil)
+	ctrlServer := controllertest.NewTestServer(controller.NewMemoryBackend())
 	pb.RegisterObjectFSControllerServer(grpcServer, ctrlServer)
 	go func() { _ = grpcServer.Serve(lis) }()
 
@@ -2196,7 +2196,7 @@ func TestStartWatcherReconnectResync(t *testing.T) {
 	// Start new server and buffer listener
 	lis2 := bufconn.Listen(1024 * 1024)
 	grpcServer2 := grpc.NewServer()
-	ctrlServer2 := controllertest.NewTestServer(nil)
+	ctrlServer2 := controllertest.NewTestServer(controller.NewMemoryBackend())
 	pb.RegisterObjectFSControllerServer(grpcServer2, ctrlServer2)
 	go func() { _ = grpcServer2.Serve(lis2) }()
 	defer grpcServer2.Stop()
@@ -2241,7 +2241,7 @@ func TestFsyncSlowSyncSucceedsWithinSyncTimeout(t *testing.T) {
 		return handler(ctx, req)
 	}
 	grpcServer := grpc.NewServer(grpc.UnaryInterceptor(interceptor))
-	ctrlServer := controllertest.NewTestServer(nil)
+	ctrlServer := controllertest.NewTestServer(controller.NewMemoryBackend())
 	pb.RegisterObjectFSControllerServer(grpcServer, ctrlServer)
 	go func() { _ = grpcServer.Serve(lis) }()
 	defer grpcServer.Stop()
@@ -3968,7 +3968,7 @@ func TestPushDirtyChunksToStaging_DrainAndRetryOnInitialENOSPC(t *testing.T) {
 	lis := bufconn.Listen(1024 * 1024)
 	grpcServer := grpc.NewServer()
 	// Set controller staging cap to 64 KiB
-	server := controllertest.NewTestServer(nil, controller.WithServerMaxStagingBytes(64*1024))
+	server := controllertest.NewTestServer(controller.NewMemoryBackend(), controller.WithServerMaxStagingBytes(64*1024))
 	pb.RegisterObjectFSControllerServer(grpcServer, server)
 
 	go func() {
@@ -7240,7 +7240,7 @@ func TestSyncClosedInodes_TenClosedInodesOverlapInTime(t *testing.T) {
 
 func TestOpen_ReaderCacheInvalidationOnMovedStreamPosition(t *testing.T) {
 	ctx := t.Context()
-	ctrlServer := controllertest.NewTestServer(nil)
+	ctrlServer := controllertest.NewTestServer(controller.NewMemoryBackend())
 	vol, err := ctrlServer.GetVolume("test-open-inval-vol")
 	if err != nil {
 		t.Fatalf("GetVolume failed: %v", err)

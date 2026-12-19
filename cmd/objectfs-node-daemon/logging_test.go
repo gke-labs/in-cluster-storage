@@ -30,6 +30,7 @@ import (
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
 	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller/controllertest"
 	"github.com/gke-labs/in-cluster-storage/pkg/scoped"
 	"github.com/go-logr/logr"
@@ -150,7 +151,7 @@ func TestNodeDaemon_FuseMountContext_LoggerHasVolumeAndTarget(t *testing.T) {
 	klog.SetLogger(rootLogger)
 	defer klog.ClearLogger()
 
-	server := controllertest.NewTestServer(nil)
+	server := controllertest.NewTestServer(controller.NewMemoryBackend())
 	volumeID := "test-fuse-logging-vol"
 
 	listener := bufconn.Listen(1024 * 1024)
@@ -293,7 +294,7 @@ func TestNodeDaemon_ExclusiveLocalLogging(t *testing.T) {
 	// Simulate gRPC interceptor which sets the CSI handle as volume on ctx.
 	ctx := scoped.WithLog(t.Context(), rootLogger.WithValues("volume", csiHandle))
 
-	server := controllertest.NewTestServer(nil)
+	server := controllertest.NewTestServer(controller.NewMemoryBackend())
 	listener := bufconn.Listen(1024 * 1024)
 	grpcServer := grpc.NewServer()
 	pb.RegisterObjectFSControllerServer(grpcServer, server)
@@ -412,7 +413,7 @@ func TestNodeDaemon_MaterialiseLogging(t *testing.T) {
 	// Simulate gRPC interceptor setting CSI handle as volume on ctx.
 	ctx := scoped.WithLog(t.Context(), rootLogger.WithValues("volume", csiHandle))
 
-	server := controllertest.NewTestServer(nil)
+	server := controllertest.NewTestServer(controller.NewMemoryBackend())
 	listener := bufconn.Listen(1024 * 1024)
 	grpcServer := grpc.NewServer()
 	pb.RegisterObjectFSControllerServer(grpcServer, server)
@@ -574,7 +575,7 @@ func TestNodeDaemon_FUSELogging(t *testing.T) {
 	// Simulate gRPC interceptor which sets the CSI handle as volume on ctx.
 	ctx := scoped.WithLog(t.Context(), rootLogger.WithValues("volume", csiHandle))
 
-	server := controllertest.NewTestServer(nil)
+	server := controllertest.NewTestServer(controller.NewMemoryBackend())
 	listener := bufconn.Listen(1024 * 1024)
 	grpcServer := grpc.NewServer()
 	pb.RegisterObjectFSControllerServer(grpcServer, server)

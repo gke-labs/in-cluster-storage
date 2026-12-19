@@ -33,6 +33,7 @@ import (
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller/controllertest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -147,7 +148,7 @@ func startRetryFaultController(t *testing.T, extraDialOptions ...grpc.DialOption
 	})
 
 	grpcServer := grpc.NewServer()
-	wrapper := newRetryFaultControllerServer(controllertest.NewTestServer(nil))
+	wrapper := newRetryFaultControllerServer(controllertest.NewTestServer(controller.NewMemoryBackend()))
 	pb.RegisterObjectFSControllerServer(grpcServer, wrapper)
 
 	serveDone := make(chan error, 1)

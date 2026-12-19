@@ -304,6 +304,7 @@ type Server struct {
 	volumes     map[string]*Volume
 	backend     ObjectStorageBackend
 	blobStore   *blob.Store
+	clock       blob.Clock
 	broadcaster *EventBroadcaster
 
 	shuttingDownOnce sync.Once
@@ -403,9 +404,7 @@ type ServerOption func(*Server)
 // WithServerClock sets the clock used for pack read and upload timestamps.
 func WithServerClock(clock blob.Clock) ServerOption {
 	return func(s *Server) {
-		if s.blobStore != nil {
-			s.blobStore.SetClock(clock)
-		}
+		s.clock = clock
 	}
 }
 
@@ -623,9 +622,9 @@ func WithServerTempWALDir(dir string) ServerOption {
 
 // NewServer creates a new Server. Callers must call Server.Start(ctx) to start background
 // loops (including the staging drain loop).
-func NewServer(backend ObjectStorageBackend, opts ...ServerOption) *Server {
+func NewServer(backend ObjectStorageBackend, opts ...ServerOption) (*Server, error) {
 	if backend == nil {
-		backend = NewMemoryBackend()
+		return nil, errors.New("server requires an object storage backend")
 	}
 	s := &Server{
 		shuttingDown:      make(chan struct{}),
@@ -663,6 +662,9 @@ func NewServer(backend ObjectStorageBackend, opts ...ServerOption) *Server {
 	for _, opt := range opts {
 		opt(s)
 	}
+	if s.clock != nil {
+		s.blobStore.SetClock(s.clock)
+	}
 	if s.metadata.dir != "" {
 		s.blobStore.SetPackTableCacheDirectory(filepath.Join(s.metadata.dir, "_pack-tables"))
 	}
@@ -684,7 +686,7 @@ func NewServer(backend ObjectStorageBackend, opts ...ServerOption) *Server {
 	if s.wal.dir == "" && s.wal.streamFactory == nil && s.wal.testCleanup == nil {
 		s.wal.dirErr = errors.New("wal directory is required: no --wal-dir configured")
 	}
-	return s
+	return s, nil
 }
 
 func (s *Server) openStreamForVolume(ctx context.Context, volumeID string, dir string) (stream walclient.Stream, err error) {
@@ -783,10 +785,7 @@ func (s *Server) createVolumeInstanceLocked(ctx context.Context, volumeID string
 	if s.acceptUnversioned {
 		volumeOptions = append(volumeOptions, WithAcceptUnversioned(true))
 	}
-	if s.blobStore != nil {
-		volumeOptions = append(volumeOptions, WithBlobStore(s.blobStore))
-	}
-	volumeOptions = append(volumeOptions, WithServer(s))
+	volumeOptions = append(volumeOptions, WithBlobStore(s.blobStore), WithServer(s))
 
 	return NewVolume(volumeID, s.backend, s.broadcaster, volumeOptions...)
 }
@@ -848,7 +847,7 @@ func (s *Server) Start(ctx context.Context) error {
 // returns via RefreshIndexes's caller-side select, while the shared refresh
 // itself runs detached and is left to finish or end with the process.
 func (s *Server) refreshBlobIndexes(ctx context.Context) error {
-	if s.blobStore == nil || ctx.Err() != nil {
+	if ctx.Err() != nil {
 		return nil
 	}
 	if err := s.blobStore.RefreshIndexes(ctx); err != nil && ctx.Err() == nil {
@@ -1652,9 +1651,6 @@ func (s *Server) WatchVolume(req *pb.WatchVolumeRequest, stream pb.ObjectFSContr
 }
 
 func (s *Server) ListBlobs(ctx context.Context, req *pb.ListBlobsRequest) (*pb.ListBlobsResponse, error) {
-	if s.blobStore == nil {
-		return &pb.ListBlobsResponse{EndOfData: true}, nil
-	}
 	shas, endOfData, err := s.blobStore.ListBlobs(ctx, blob.ListBlobsOptions{
 		FromSHA:   req.GetFromSha(),
 		Limit:     int(req.GetLimit()),
@@ -1673,10 +1669,6 @@ func (s *Server) ListBlobs(ctx context.Context, req *pb.ListBlobsRequest) (*pb.L
 // for one volume served by this controller under packs/<volume>/ and deletes
 // the inputs once the output is verified.
 func (s *Server) CompactPacks(ctx context.Context, request *pb.CompactPacksRequest) (*pb.CompactPacksResponse, error) {
-	if s.blobStore == nil {
-		return nil, status.Error(codes.FailedPrecondition, "blob store is not configured")
-	}
-
 	volumeID := request.GetVolumeId()
 	if !isValidVolumeID(volumeID) {
 		return nil, status.Errorf(codes.InvalidArgument, "invalid volume ID %q (must match [A-Za-z0-9._-] and not be '.' or '..')", volumeID)
@@ -1731,9 +1723,6 @@ func (s *Server) GetBlob(req *pb.GetBlobRequest, stream pb.ObjectFSController_Ge
 	volumeID := req.GetVolumeId()
 	if volumeID != "" && !isValidVolumeID(volumeID) {
 		return status.Errorf(codes.InvalidArgument, "invalid volume ID %q (must match [A-Za-z0-9._-] and not be '.' or '..')", volumeID)
-	}
-	if s.blobStore == nil {
-		return status.Errorf(codes.NotFound, "blob %s not found", sha)
 	}
 
 	offset := req.GetOffset()

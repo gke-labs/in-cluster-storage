@@ -932,7 +932,10 @@ func TestStagingDrain_FailedSyncAfterEpisodeEndsDoesNotStaleSkip(t *testing.T) {
 func TestStagingDrain_LoopStopsOnCloseAndShutdown(t *testing.T) {
 	t.Run("Close", func(t *testing.T) {
 		backend := NewMemoryBackend()
-		server := NewServer(backend, WithServerMaxLocalStagingBytes(1024*1024))
+		server, err := NewServer(backend, WithServerMaxLocalStagingBytes(1024*1024))
+		if err != nil {
+			t.Fatalf("NewServer failed: %v", err)
+		}
 		ctx := t.Context()
 		if err := server.Start(ctx); err != nil {
 			t.Fatalf("server.Start failed: %v", err)
@@ -959,7 +962,10 @@ func TestStagingDrain_LoopStopsOnCloseAndShutdown(t *testing.T) {
 
 	t.Run("Shutdown", func(t *testing.T) {
 		backend := NewMemoryBackend()
-		server := NewServer(backend, WithServerMaxLocalStagingBytes(1024*1024))
+		server, err := NewServer(backend, WithServerMaxLocalStagingBytes(1024*1024))
+		if err != nil {
+			t.Fatalf("NewServer failed: %v", err)
+		}
 		ctx := t.Context()
 		if err := server.Start(ctx); err != nil {
 			t.Fatalf("server.Start failed: %v", err)

@@ -30,6 +30,7 @@ import (
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller/controllertest"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/fuseholder"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/volumemode"
@@ -67,7 +68,7 @@ func TestParseEndpoint(t *testing.T) {
 
 func setupTestDriver(t *testing.T) *objectFSDriver {
 	ctx := t.Context()
-	server := controllertest.NewTestServer(nil)
+	server := controllertest.NewTestServer(controller.NewMemoryBackend())
 	listener := bufconn.Listen(1024 * 1024)
 	grpcServer := grpc.NewServer()
 	pb.RegisterObjectFSControllerServer(grpcServer, server)

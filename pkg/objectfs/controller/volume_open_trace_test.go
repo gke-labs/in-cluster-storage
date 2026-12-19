@@ -48,11 +48,14 @@ func TestVolumeOpenTracing(t *testing.T) {
 	bufferTest, cleanup := buffertest.Start(ctx, t, buffertest.WithBackend(backend))
 	t.Cleanup(cleanup)
 
-	server := NewServer(backend,
+	server, err := NewServer(backend,
 		WithServerWAL(t.TempDir(), bufferTest.Target, walclient.Witness),
 		WithServerWALDialOptions(bufferTest.DialOpts...),
 		WithServerMetadataDir(t.TempDir()),
 	)
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
+	}
 	t.Cleanup(func() {
 		if err := server.Close(); err != nil {
 			t.Errorf("server.Close failed: %v", err)

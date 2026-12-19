@@ -404,7 +404,10 @@ func startup(ctx context.Context, options Options) (started *startedController, 
 			grpc.ChainStreamInterceptor(grpcutil.StreamServerInterceptor(), authInterceptor.StreamServerInterceptor()),
 		)
 	}
-	server := controller.NewServer(backend, serverOptions...)
+	server, err := controller.NewServer(backend, serverOptions...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create server: %w", err)
+	}
 	if err := server.Start(ctx); err != nil {
 		return nil, fmt.Errorf("failed to start server: %w", err)
 	}

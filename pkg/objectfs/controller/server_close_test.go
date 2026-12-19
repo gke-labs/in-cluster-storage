@@ -71,7 +71,7 @@ func TestServer_Close_ClosesVolumesConcurrently(t *testing.T) {
 		}
 	}
 
-	server := NewServer(
+	server, err := NewServer(
 		NewMemoryBackend(),
 		WithServerMetadataDir(t.TempDir()),
 		WithServerStreamFactory(func(volumeID string) (walclient.Stream, error) {
@@ -82,6 +82,9 @@ func TestServer_Close_ClosesVolumesConcurrently(t *testing.T) {
 			return stream, nil
 		}),
 	)
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
+	}
 	if err := server.Start(t.Context()); err != nil {
 		t.Fatalf("server.Start failed: %v", err)
 	}
@@ -203,7 +206,10 @@ func (h *writerLockHarness) startServer(extraOptions ...ServerOption) *Server {
 		WithServerMetadataDir(h.t.TempDir()),
 		WithServerWithoutFsync(),
 	}, extraOptions...)
-	server := NewServer(h.backend, options...)
+	server, err := NewServer(h.backend, options...)
+	if err != nil {
+		h.t.Fatalf("NewServer failed: %v", err)
+	}
 	if err := server.Start(h.t.Context()); err != nil {
 		h.t.Fatalf("server.Start failed: %v", err)
 	}

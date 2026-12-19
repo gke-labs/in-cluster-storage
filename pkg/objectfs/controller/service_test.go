@@ -771,7 +771,7 @@ func TestConcurrentFlusherAndMutationsRace(t *testing.T) {
 
 func TestControllerPushNotifications(t *testing.T) {
 	ctx := t.Context()
-	server := NewTestServer(t, nil)
+	server := NewTestServer(t, NewMemoryBackend())
 	volumeID := "test-watch-vol"
 
 	ch := server.broadcaster.Subscribe(volumeID)
@@ -852,7 +852,7 @@ func TestEventBroadcasterSlowSubscriber(t *testing.T) {
 
 func TestConcurrentAttributeMutationAndReadRace(t *testing.T) {
 	ctx := t.Context()
-	server := NewTestServer(t, nil, WithServerMetadataApplierBatchSize(5))
+	server := NewTestServer(t, NewMemoryBackend(), WithServerMetadataApplierBatchSize(5))
 	volumeID := "test-race-vol"
 
 	// Create test files
@@ -5947,7 +5947,7 @@ func TestInlineToChunkedTransitionUploadsChunk0OnRestart(t *testing.T) {
 
 func TestGetManifest(t *testing.T) {
 	ctx := t.Context()
-	server := NewTestServer(t, nil)
+	server := NewTestServer(t, NewMemoryBackend())
 	volumeID := "test-manifest-vol"
 
 	// 1. Create small inline file
@@ -8028,7 +8028,10 @@ func TestDeleteVolume_RPCAndCSI(t *testing.T) {
 			WithServerMetadataDir(t.TempDir()),
 			WithServerWithoutFsync(),
 		}
-		server := NewServer(backend, append(opts, extraOpts...)...)
+		server, err := NewServer(backend, append(opts, extraOpts...)...)
+		if err != nil {
+			t.Fatalf("NewServer failed: %v", err)
+		}
 		t.Cleanup(func() {
 			if err := server.Close(); err != nil {
 				t.Errorf("server.Close failed: %v", err)

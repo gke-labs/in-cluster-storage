@@ -43,7 +43,10 @@ func NewTestServer(backend controller.ObjectStorageBackend, opts ...controller.S
 				}
 			}),
 		}, opts...)
-		server := controller.NewServer(backend, opts...)
+		server, err := controller.NewServer(backend, opts...)
+		if err != nil {
+			panic(err)
+		}
 		if err := server.Start(context.Background()); err != nil {
 			panic(err)
 		}
@@ -79,7 +82,10 @@ func NewTestServer(backend controller.ObjectStorageBackend, opts ...controller.S
 		controller.WithServerTestCleanup(combinedCleanup),
 	}
 	testOpts = append(testOpts, opts...)
-	server := controller.NewServer(backend, testOpts...)
+	server, err := controller.NewServer(backend, testOpts...)
+	if err != nil {
+		panic(err)
+	}
 	if err := server.Start(ctx); err != nil {
 		panic(err)
 	}

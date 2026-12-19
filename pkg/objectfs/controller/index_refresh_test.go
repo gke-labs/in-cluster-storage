@@ -81,7 +81,10 @@ func TestBackgroundIndexRefresh_ReadyAndJoin(t *testing.T) {
 		release := func() { releaseOnce.Do(func() { close(backend.releaseList) }) }
 		defer release()
 
-		server := NewServer(backend)
+		server, err := NewServer(backend)
+		if err != nil {
+			t.Fatalf("NewServer failed: %v", err)
+		}
 		if err := server.Start(t.Context()); err != nil {
 			t.Fatalf("server.Start failed: %v", err)
 		}
@@ -129,7 +132,10 @@ func TestBackgroundIndexRefresh_StartFailsThenReadSucceeds(t *testing.T) {
 		backend := &countingBlockableBackend{ObjectStorageBackend: baseBackend}
 		backend.failList.Store(true)
 
-		server := NewServer(backend)
+		server, err := NewServer(backend)
+		if err != nil {
+			t.Fatalf("NewServer failed: %v", err)
+		}
 		if err := server.Start(t.Context()); err != nil {
 			t.Fatalf("server.Start failed with unreachable backend: %v", err)
 		}
