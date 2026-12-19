@@ -5,7 +5,7 @@ go 1.27.5
 require (
 	github.com/container-storage-interface/spec v1.14.0
 	github.com/gke-labs/in-cluster-storage v0.0.0-20261201233436-9cfa36bb6e4f
-	golang.org/x/sys v0.50.0
+	golang.org/x/sys v0.51.0
 	google.golang.org/grpc v1.85.0
 	k8s.io/klog/v2 v2.140.0
 )
