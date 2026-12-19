@@ -6554,6 +6554,15 @@ func (v *Volume) openBarrier(ctx context.Context, inodeID uint64) error {
 	defer cancel()
 
 	start := time.Now()
+	barrierTimeoutError := func(reason string) error {
+		if ctx.Err() != nil {
+			return fmt.Errorf("open barrier waiting on %s: %w", reason, ctx.Err())
+		}
+		elapsed := time.Since(start)
+		scoped.Log(ctx).Info("open barrier timed out", "volume", v.volumeID, "inode", inodeID, "elapsed", elapsed, "reason", reason)
+		return fmt.Errorf("open barrier timed out after %v waiting on %s", elapsed, reason)
+	}
+
 	waitReason, err := v.drainPendingInode(barrierCtx, inodeID)
 	if err == nil && waitReason == "" {
 		return nil
@@ -6562,15 +6571,17 @@ func (v *Volume) openBarrier(ctx context.Context, inodeID uint64) error {
 		return syscall.EIO
 	}
 	if err != nil && (waitReason == "staged_inode_sync" || barrierCtx.Err() == nil) {
-		klog.Warningf("ObjectFS volume %s inode %d open barrier sync failed after %v: %v", v.volumeID, inodeID, time.Since(start), err)
-		return syscall.EIO
+		if ctx.Err() == nil && errors.Is(barrierCtx.Err(), context.DeadlineExceeded) && errors.Is(err, context.DeadlineExceeded) {
+			return barrierTimeoutError(waitReason)
+		}
+		scoped.Log(ctx).Error(err, "open barrier sync failed", "volume", v.volumeID, "inode", inodeID, "elapsed", time.Since(start))
+		return fmt.Errorf("open barrier sync failed: %w", err)
 	}
 	if err != nil || (waitReason == "staged_inode_sync" && barrierCtx.Err() != nil) {
 		if waitReason == "" {
 			waitReason = "context_timeout"
 		}
-		klog.Warningf("ObjectFS volume %s inode %d open barrier timed out after %v waiting on %s", v.volumeID, inodeID, time.Since(start), waitReason)
-		return syscall.EIO
+		return barrierTimeoutError(waitReason)
 	}
 	action := "waited on"
 	if waitReason == "staged_inode_sync" {

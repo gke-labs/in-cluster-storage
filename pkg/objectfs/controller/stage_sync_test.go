@@ -35,6 +35,7 @@ import (
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/grpcutil"
 	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/blob"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal"
 	"github.com/gke-labs/in-cluster-storage/pkg/wal/buffer/buffertest"
@@ -1483,6 +1484,40 @@ func TestOpenBarrier_TimeoutReturnsEIO(t *testing.T) {
 	}
 	if openResp.GetError() != int32(syscall.EIO) {
 		t.Fatalf("Open expected error %d (EIO), got %d", syscall.EIO, openResp.GetError())
+	}
+}
+
+func TestOpenBarrier_ObjectStoreUnavailableReturnsResend(t *testing.T) {
+	ctx := t.Context()
+	backend := &unavailablePutBackend{ObjectStorageBackend: NewMemoryBackend()}
+	server := NewTestServer(t, backend)
+	t.Cleanup(func() { backend.unavailable.Store(false) })
+
+	volumeID := "test-open-barrier-resend"
+	volume, err := server.getOrCreateVolume(ctx, volumeID)
+	if err != nil {
+		t.Fatalf("getOrCreateVolume failed: %v", err)
+	}
+	volume.SetConsistencyMode(pb.ConsistencyMode_CLOSE_TO_OPEN)
+	created, err := testCreateFile(ctx, server, volumeID, "/file.bin", 0644, nil, 0, 0)
+	if err != nil || created.GetError() != 0 {
+		t.Fatalf("CreateFile failed: err=%v errno=%d", err, created.GetError())
+	}
+	inodeID := created.GetAttr().GetInode().GetIno()
+	written, err := server.WriteFile(ctx, &pb.WriteFileRequest{VolumeId: volumeID, Inode: inodeID, Data: make([]byte, 64*1024), WriteMode: pb.WriteMode_LAZY})
+	if err != nil || written.GetError() != 0 {
+		t.Fatalf("WriteFile failed: err=%v errno=%d", err, written.GetError())
+	}
+
+	backend.unavailable.Store(true)
+	response, err := server.Open(ctx, &pb.OpenRequest{VolumeId: volumeID, Inode: inodeID})
+	if _, resend := grpcutil.ResendDelay(err); !resend || response != nil {
+		t.Fatalf("Open during outage = (%v, %v), want nil response with resend status", response, err)
+	}
+	backend.unavailable.Store(false)
+	response, err = server.Open(ctx, &pb.OpenRequest{VolumeId: volumeID, Inode: inodeID})
+	if err != nil || response.GetError() != 0 {
+		t.Fatalf("Open after recovery = (%v, %v), want success", response, err)
 	}
 }
 
