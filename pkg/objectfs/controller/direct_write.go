@@ -317,28 +317,33 @@ func (v *Volume) ensureOpenLocalPackLocked(ctx context.Context, isLocalDurabilit
 // appendChunksToOpenLocalPack appends chunk payloads to the volume's readable open
 // local IncrementalPack, registers entries in blobStore, accounts unuploaded bytes
 // on LOCAL volumes, arms the seal timer, and triggers eager sealing at slot/byte cap.
+// On BLOB_DURABILITY_LOCAL volumes it also returns the deduplicated local pack IDs
+// written to so metadata WAL appends can be gated behind their object-store uploads.
 // Requires no locks held; acquires v.stagingMu.
-func (v *Volume) appendChunksToOpenLocalPack(ctx context.Context, payloads []directChunkPayload, writeDataBytes int64, blobDurability pb.BlobDurability) ([]directWrittenChunk, error) {
+func (v *Volume) appendChunksToOpenLocalPack(ctx context.Context, payloads []directChunkPayload, writeDataBytes int64, blobDurability pb.BlobDurability) ([]directWrittenChunk, []uint64, error) {
 	v.stagingMu.Lock()
 	defer v.stagingMu.Unlock()
 
 	if err := v.rejectMutationLocked(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	isLocalDurability := blobDurability == pb.BlobDurability_BLOB_DURABILITY_LOCAL
 	if isLocalDurability && v.limits.maxStagingBytes > 0 && v.unuploadedPackBytes+writeDataBytes > v.limits.maxStagingBytes {
-		return nil, syscall.ENOSPC
+		return nil, nil, syscall.ENOSPC
 	}
 
 	written := make([]directWrittenChunk, 0, len(payloads))
+	var packIDs []uint64
+	var lastPackID uint64
 	for _, payload := range payloads {
 		info, err := v.ensureOpenLocalPackLocked(ctx, isLocalDurability)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
+		packID := v.activePackID
 		entry, err := v.activePack.Append(ctx, payload.data)
 		if err != nil {
-			return nil, fmt.Errorf("failed appending chunk %d to open local pack: %w", payload.index, err)
+			return nil, nil, fmt.Errorf("failed appending chunk %d to open local pack: %w", payload.index, err)
 		}
 
 		appendTime := v.now()
@@ -355,6 +360,10 @@ func (v *Volume) appendChunksToOpenLocalPack(ctx context.Context, payloads []dir
 			info.openPayloadBytes += int64(len(payload.data))
 			v.reconcilePackUnuploadedBytesLocked(info)
 			v.armOpenPackSealTimerLocked()
+			if packID != lastPackID {
+				packIDs = append(packIDs, packID)
+				lastPackID = packID
+			}
 		}
 
 		written = append(written, directWrittenChunk{
@@ -364,7 +373,7 @@ func (v *Volume) appendChunksToOpenLocalPack(ctx context.Context, payloads []dir
 		})
 		v.sealActivePackIfFullLocked(isLocalDurability)
 	}
-	return written, nil
+	return written, packIDs, nil
 }
 
 func (v *Volume) sealActivePackIfFullLocked(isLocalDurability bool) {
@@ -588,26 +597,34 @@ func (v *Volume) putChunksToObjectStore(ctx context.Context, payloads []directCh
 }
 
 func (v *Volume) executeDirectChunkedWrite(ctx context.Context, inodeID uint64, offset int64, data []byte, blobDurability pb.BlobDurability, plan *directChunkWritePlan) (int64, time.Time, uint64, error) {
-	if blobDurability == pb.BlobDurability_BLOB_DURABILITY_LOCAL && v.server != nil {
-		stagingBytesNeeded := int64(plan.endChunk-plan.startChunk+1) * plan.chunkSize
-		if err := v.server.diskLimits.wait(ctx, v.volumeID, stagingBytesNeeded, v.server.triggerLocalPackUploads); err != nil {
-			return 0, time.Time{}, 0, err
+	if blobDurability == pb.BlobDurability_BLOB_DURABILITY_LOCAL {
+		if v.keyRing != nil {
+			if _, _, err := v.ActiveDEK(ctx); err != nil {
+				return 0, time.Time{}, 0, err
+			}
+		}
+		if v.server != nil {
+			stagingBytesNeeded := int64(plan.endChunk-plan.startChunk+1) * plan.chunkSize
+			if err := v.server.diskLimits.wait(ctx, v.volumeID, stagingBytesNeeded, v.server.triggerLocalPackUploads); err != nil {
+				return 0, time.Time{}, 0, err
+			}
 		}
 	}
 	payloads := buildDirectChunkPayloads(offset, data, plan)
 	var (
 		writtenChunks []directWrittenChunk
+		packIDs       []uint64
 		err           error
 	)
 	if blobDurability == pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE {
 		writtenChunks, err = v.putChunksToObjectStore(ctx, payloads)
 	} else {
-		writtenChunks, err = v.appendChunksToOpenLocalPack(ctx, payloads, int64(len(data)), blobDurability)
+		writtenChunks, packIDs, err = v.appendChunksToOpenLocalPack(ctx, payloads, int64(len(data)), blobDurability)
 	}
 	if err != nil {
 		return 0, time.Time{}, 0, err
 	}
-	return v.commitDirectChunkedWrite(ctx, inodeID, plan, writtenChunks)
+	return v.commitDirectChunkedWrite(ctx, inodeID, plan, writtenChunks, packIDs)
 }
 
 // commitDirectWrite runs the shared lock/tx/inode-lookup/backpressure preamble,
@@ -722,10 +739,15 @@ func (v *Volume) writeFileDirectInline(ctx context.Context, inodeID uint64, offs
 	})
 }
 
-func (v *Volume) commitDirectChunkedWrite(ctx context.Context, inodeID uint64, plan *directChunkWritePlan, writtenChunks []directWrittenChunk) (int64, time.Time, uint64, error) {
+func (v *Volume) commitDirectChunkedWrite(ctx context.Context, inodeID uint64, plan *directChunkWritePlan, writtenChunks []directWrittenChunk, packIDs []uint64) (int64, time.Time, uint64, error) {
 	newSize, modTime, commitSeq, _, err := v.commitDirectWrite(ctx, inodeID, func(tx *sds.Tx, node *CachedInode, now, ctime time.Time) (int64, []chunkBlobRequest, error) {
 		if v.inodeContentGenerationLocked(inodeID) != plan.contentGen {
 			return 0, nil, errDirectWriteConflict
+		}
+		if len(packIDs) > 0 {
+			if gate := v.walGate.Load(); gate != nil {
+				gate.AddPendingPacks(packIDs...)
+			}
 		}
 		node.InlineData = nil
 		if node.Chunks == nil {

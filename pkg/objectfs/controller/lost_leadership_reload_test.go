@@ -465,6 +465,10 @@ func TestServer_Shutdown_DropsLostLeadershipVolumeAndDrainsHealthyVolume(t *test
 			)
 			createCommittedFile(t, controllerA, supersededVolumeID, "/initial.txt", []byte("initial"))
 			createCommittedFile(t, controllerA, healthyVolumeID, "/initial.txt", []byte("initial"))
+			healthyVolume, _ := controllerA.loadedVolume(healthyVolumeID)
+			if err := healthyVolume.PersistMetadataDurability(ctx, pb.MetadataDurability_BARRIER); err != nil {
+				t.Fatalf("healthyVolume.PersistMetadataDurability(BARRIER): %v", err)
+			}
 
 			// Write a chunked file on the healthy LOCAL volume so Shutdown must seal and upload its local pack via Volume.Stop.
 			stagedPayload := bytes.Repeat([]byte("staged-on-healthy-volume-drained-by-shutdown"), 256)

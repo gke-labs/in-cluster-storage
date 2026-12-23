@@ -35,6 +35,7 @@ func TestControllerStagedBytesAccounting(t *testing.T) {
 	server := NewTestServer(t, backend,
 		WithServerMaxStagingBytes(64*1024*1024),
 		WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL),
+		WithServerMetadataDurability(pb.MetadataDurability_BARRIER),
 		WithServerSyncCoalesceWindow(10*time.Minute),
 	)
 	defer func() {
@@ -197,6 +198,7 @@ func TestControllerStagedBytesAccounting_CloseVolumeWithInFlightSync(t *testing.
 	server := NewTestServer(t, backend,
 		WithServerMetadataIndex("memory"),
 		WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL),
+		WithServerMetadataDurability(pb.MetadataDurability_BARRIER),
 		WithServerSyncCoalesceWindow(10*time.Minute),
 		WithServerStreamFactory(func(volumeID string) (walclient.Stream, error) {
 			if volumeID == volume1ID {

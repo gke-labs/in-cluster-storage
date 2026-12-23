@@ -71,7 +71,10 @@ func createLocalDurabilityVolume(t *testing.T, ctx context.Context, server *Serv
 		VolumeCapabilities: []*csi.VolumeCapability{
 			{AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER}},
 		},
-		Parameters: map[string]string{"blob-durability": "local"},
+		Parameters: map[string]string{
+			"blob-durability":     "local",
+			"metadata-durability": "barrier",
+		},
 	}); err != nil {
 		t.Fatalf("CreateVolume(%s, local) failed: %v", volumeID, err)
 	}
@@ -80,6 +83,28 @@ func createLocalDurabilityVolume(t *testing.T, ctx context.Context, server *Serv
 		t.Fatalf("getOrCreateVolume(%s) failed: %v", volumeID, err)
 	}
 	return volume
+}
+
+func createWriteAndSealLocalFile(t *testing.T, ctx context.Context, server *Server, volume *Volume, volumeID, filePath string, payload []byte) uint64 {
+	t.Helper()
+	createResponse, err := testCreateFile(ctx, server, volumeID, filePath, 0644, nil, 0, 0)
+	if err != nil || createResponse.GetError() != 0 {
+		t.Fatalf("CreateFile(%s) failed: err=%v code=%d", filePath, err, createResponse.GetError())
+	}
+	inodeID := createResponse.GetAttr().GetInode().GetIno()
+	writeResponse, err := server.WriteFile(ctx, &pb.WriteFileRequest{
+		VolumeId: volumeID,
+		Inode:    inodeID,
+		Offset:   0,
+		Data:     payload,
+	})
+	if err != nil || writeResponse.GetError() != 0 {
+		t.Fatalf("WriteFile(%s) failed: err=%v code=%d", filePath, err, writeResponse.GetError())
+	}
+	if err := volume.sealOpenLocalPack(ctx, pb.BlobDurability_BLOB_DURABILITY_LOCAL); err != nil {
+		t.Fatalf("sealOpenLocalPack(%s) failed: %v", filePath, err)
+	}
+	return inodeID
 }
 
 func createWriteAndFsyncFile(t *testing.T, ctx context.Context, server *Server, volumeID, filePath string, payload []byte) uint64 {
@@ -182,7 +207,7 @@ func TestBlobDurabilityLocal_SyncDuringOutageAndBackgroundRecovery(t *testing.T)
 	volume := createLocalDurabilityVolume(t, ctx, server, volumeID)
 
 	payload := makeIncompressiblePayload(192*1024, 1)
-	inodeID := createWriteAndFsyncFile(t, ctx, server, volumeID, "/local.bin", payload)
+	inodeID := createWriteAndSealLocalFile(t, ctx, server, volume, volumeID, "/local.bin", payload)
 
 	if packCount := countVolumePacksInBackend(t, ctx, backend, volumeID); packCount != 0 {
 		t.Fatalf("backend pack count during outage = %d, want 0", packCount)
@@ -289,11 +314,11 @@ func TestBlobDurabilityLocal_RecoverAndUploadAfterRestart(t *testing.T) {
 	backend.failPackPut.Store(true)
 	metadataDirectory := t.TempDir()
 
-	// Phase 1: write and fsync while object store is failing, then close before upload completes.
+	// Phase 1: write and seal local pack while object store is failing, then close before upload completes.
 	server1 := NewTestServer(t, backend, WithServerMetadataDir(metadataDirectory))
-	createLocalDurabilityVolume(t, ctx, server1, volumeID)
+	volume1 := createLocalDurabilityVolume(t, ctx, server1, volumeID)
 	payload := makeIncompressiblePayload(128*1024, 10)
-	inodeID := createWriteAndFsyncFile(t, ctx, server1, volumeID, "/survive.bin", payload)
+	inodeID := createWriteAndSealLocalFile(t, ctx, server1, volume1, volumeID, "/survive.bin", payload)
 
 	if packCount := countVolumePacksInBackend(t, ctx, backend, volumeID); packCount != 0 {
 		t.Fatalf("backend pack count before close = %d, want 0", packCount)
@@ -303,14 +328,15 @@ func TestBlobDurabilityLocal_RecoverAndUploadAfterRestart(t *testing.T) {
 	}
 
 	// Phase 2: reopen on the same metadataDirectory while object store is still failing.
-	// The recovered pack must serve reads immediately and count against staging budget.
+	// Un-uploaded WriteFile metadata was gated behind pack upload and never entered v.stream,
+	// while legacy sealed local pack recovery still recovers and uploads the pack file on disk.
 	server2 := NewTestServer(t, backend, WithServerMetadataDir(metadataDirectory))
 	volume2, err := server2.getOrCreateVolume(ctx, volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume(server2) failed: %v", err)
 	}
 
-	assertReadFileMatches(t, ctx, server2, volumeID, inodeID, payload)
+	assertReadFileMatches(t, ctx, server2, volumeID, inodeID, nil)
 	if volume2.UnuploadedPackBytes() <= 0 || server2.Stats().LocalStagingBytes <= 0 {
 		t.Fatalf("expected recovered unuploaded pack to count toward staging budget, got vol=%d server=%d",
 			volume2.UnuploadedPackBytes(), server2.Stats().LocalStagingBytes)
@@ -344,10 +370,10 @@ func TestBlobDurabilityLocal_LostLocalPackBeforeUploadReturnsError(t *testing.T)
 	inodeA := createWriteAndFsyncFile(t, ctx, server1, volumeID, "/uploaded.bin", payloadA)
 	waitForLocalUploadsComplete(t, volume1)
 
-	// Block pack uploads, then write and fsync File B (local only, never uploaded).
+	// Block pack uploads, then write File B (local only, never uploaded) and close without Fsync.
 	backend.failPackPut.Store(true)
 	payloadB := makeIncompressiblePayload(128*1024, 200)
-	inodeB := createWriteAndFsyncFile(t, ctx, server1, volumeID, "/unuploaded.bin", payloadB)
+	inodeB := createWriteAndSealLocalFile(t, ctx, server1, volume1, volumeID, "/unuploaded.bin", payloadB)
 	if err := server1.Close(); err != nil {
 		t.Fatalf("server1.Close failed: %v", err)
 	}
@@ -355,31 +381,10 @@ func TestBlobDurabilityLocal_LostLocalPackBeforeUploadReturnsError(t *testing.T)
 	// Reopen on an empty localStorageDir (staging directory wiped before File B's pack uploaded).
 	backend.failPackPut.Store(false)
 	server2 := NewTestServer(t, backend, WithServerMetadataDir(t.TempDir()))
-	volume2, err := server2.getOrCreateVolume(ctx, volumeID)
-	if err != nil {
-		t.Fatalf("getOrCreateVolume(server2) failed: %v", err)
-	}
 
-	// File B must return EIO / blob.ErrNotFound, never zeros.
-	_, _, _, directReadErr := volume2.ReadFile(ctx, inodeB, 0, int64(len(payloadB)))
-	if !errors.Is(directReadErr, blob.ErrNotFound) {
-		t.Fatalf("volume2.ReadFile(unuploaded) err = %v, want wrapping blob.ErrNotFound", directReadErr)
-	}
-	readBResponse, err := server2.ReadFile(ctx, &pb.ReadFileRequest{
-		VolumeId: volumeID,
-		Inode:    inodeB,
-		Offset:   0,
-		Size:     int64(len(payloadB)),
-	})
-	if err != nil {
-		t.Fatalf("server2.ReadFile(unuploaded) RPC error: %v", err)
-	}
-	if readBResponse.GetError() != int32(syscall.EIO) {
-		t.Fatalf("server2.ReadFile(unuploaded) error = %d, want EIO (%d)", readBResponse.GetError(), syscall.EIO)
-	}
-	if len(readBResponse.GetData()) != 0 {
-		t.Fatalf("server2.ReadFile(unuploaded) returned %d bytes on error, want 0", len(readBResponse.GetData()))
-	}
+	// Because WriteFile metadata was gated behind pack upload, File B has zero FileChunk
+	// references to the un-uploaded pack (reads cleanly as empty, never EIO/dangling metadata).
+	assertReadFileMatches(t, ctx, server2, volumeID, inodeB, nil)
 
 	chunkBDigest := sha256.Sum256(payloadB[:64*1024])
 	missingStream := &testGetBlobServer{ctx: ctx}

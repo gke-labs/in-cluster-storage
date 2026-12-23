@@ -520,6 +520,18 @@ func pinnedReadDEKFromContext(ctx context.Context, volumeID, keyID string) ([aea
 	return dek, found
 }
 
+func (v *Volume) loadedDurableDEK() (string, [aead.KeySize]byte, bool, error) {
+	v.keyRing.mu.Lock()
+	defer v.keyRing.mu.Unlock()
+	if v.keyRing.closed {
+		return "", [aead.KeySize]byte{}, false, errVolumeKeyRingClosed
+	}
+	if !v.keyRing.loaded || v.keyRing.activeKeyID == "" {
+		return "", [aead.KeySize]byte{}, false, nil
+	}
+	return v.keyRing.activeKeyID, v.keyRing.activeDEK, true, nil
+}
+
 // preparePackDEK resolves the volume's active DEK outside v.mu and pins it
 // (together with v for byte accounting, or an empty keyID when unencrypted) on
 // ctx so pack uploads performed while holding v.mu (CreateFile, TruncateFile,
@@ -536,6 +548,30 @@ func (v *Volume) preparePackDEK(ctx context.Context) (context.Context, func(), e
 	defer clear(dek[:])
 	pinnedCtx, release := withPinnedPackDEK(ctx, v, keyID, dek)
 	return pinnedCtx, release, nil
+}
+
+// preparePackDEKForUpload resolves the DEK used to upload a sealed local pack.
+// When the WAL gate has pending records blocked on local pack uploads and a
+// durable DEK is already loaded, it reuses that durable DEK without entering
+// ActiveDEK rotation (which would wait on the WAL gate behind this pack and
+// deadlock).
+func (v *Volume) preparePackDEKForUpload(ctx context.Context) (context.Context, func(), error) {
+	if v.keyRing == nil {
+		pinnedCtx, release := withPinnedPackDEK(ctx, v, "", [aead.KeySize]byte{})
+		return pinnedCtx, release, nil
+	}
+	if gate := v.walGate.Load(); gate != nil && gate.HasPending() {
+		keyID, dek, ok, err := v.loadedDurableDEK()
+		if err != nil {
+			return ctx, func() {}, err
+		}
+		if ok {
+			defer clear(dek[:])
+			pinnedCtx, release := withPinnedPackDEK(ctx, v, keyID, dek)
+			return pinnedCtx, release, nil
+		}
+	}
+	return v.preparePackDEK(ctx)
 }
 
 // seedInitialDEKLocked creates a fresh DEK for a cloned volume inside restoredIndex

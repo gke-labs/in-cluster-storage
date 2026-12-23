@@ -80,6 +80,7 @@ func setupStagedCeilingServer(t *testing.T, ceilingBytes int64) (*Server, string
 	server := NewTestServer(t, backend,
 		WithServerMaxLocalStagingBytes(ceilingBytes),
 		WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL),
+		WithServerMetadataDurability(pb.MetadataDurability_BARRIER),
 		WithServerSyncCoalesceWindow(10*time.Minute),
 	)
 
@@ -377,6 +378,7 @@ func TestStagingCeiling_SyncsLargestStagedVolumesFirst(t *testing.T) {
 	server := NewTestServer(t, backend,
 		WithServerMaxLocalStagingBytes(ceilingBytes),
 		WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL),
+		WithServerMetadataDurability(pb.MetadataDurability_BARRIER),
 		WithServerSyncCoalesceWindow(10*time.Minute),
 	)
 

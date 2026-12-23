@@ -400,6 +400,7 @@ func TestStageAndSync_MaxStagingBytesEnforced(t *testing.T) {
 	server := NewTestServer(t, NewMemoryBackend(),
 		WithServerMaxStagingBytes(128*1024),
 		WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL),
+		WithServerMetadataDurability(pb.MetadataDurability_BARRIER),
 		WithServerSyncCoalesceWindow(10*time.Minute),
 	)
 	volumeID := "test-staging-cap-vol"
@@ -836,6 +837,7 @@ func TestStagingSlotSeals_RotationAndMetrics(t *testing.T) {
 	server := NewTestServer(t, NewMemoryBackend(),
 		WithServerMaxStagingBytes(256*1024*1024),
 		WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL),
+		WithServerMetadataDurability(pb.MetadataDurability_BARRIER),
 		WithServerSyncCoalesceWindow(10*time.Minute),
 	)
 	volumeID := "test-slot-seals-vol"
@@ -1005,6 +1007,7 @@ func setupStagedVolume(t *testing.T, backend ObjectStorageBackend, opts ...Serve
 	t.Helper()
 	allOpts := append([]ServerOption{
 		WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL),
+		WithServerMetadataDurability(pb.MetadataDurability_BARRIER),
 		WithServerSyncCoalesceWindow(10 * time.Minute),
 	}, opts...)
 	server := NewTestServer(t, backend, allOpts...)
@@ -1237,6 +1240,7 @@ func TestServer_Shutdown_ParkedUploadsTimeoutPreservesVolumes(t *testing.T) {
 	server := NewTestServer(t, backend,
 		WithServerSyncTimeout(50*time.Millisecond),
 		WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL),
+		WithServerMetadataDurability(pb.MetadataDurability_BARRIER),
 		WithServerSyncCoalesceWindow(10*time.Minute),
 	)
 	volume1ID := "test-parked-vol-1"
@@ -1328,6 +1332,7 @@ func TestServer_Shutdown_FlushesStagedData(t *testing.T) {
 	backend := newRecordingBackend(NewMemoryBackend())
 	server := NewTestServer(t, backend,
 		WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL),
+		WithServerMetadataDurability(pb.MetadataDurability_BARRIER),
 		WithServerSyncCoalesceWindow(10*time.Minute),
 	)
 	volumeID := "test-shutdown-flush-vol"

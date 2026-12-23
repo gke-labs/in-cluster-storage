@@ -106,7 +106,10 @@ func TestDirectWrite_InlineAndPromotion(t *testing.T) {
 			defer closeTestServer(t, server)
 
 			volumeID := "vol-direct-inline-" + durability
-			volume := createDirectWriteVolume(t, ctx, server, volumeID, map[string]string{"blob-durability": durability})
+			volume := createDirectWriteVolume(t, ctx, server, volumeID, map[string]string{
+				"blob-durability":     durability,
+				"metadata-durability": "barrier",
+			})
 
 			eventChannel := server.broadcaster.Subscribe(volumeID)
 			defer server.broadcaster.Unsubscribe(volumeID, eventChannel)
@@ -489,7 +492,9 @@ func TestDirectWrite_SealingTriggersAndCrashRecovery(t *testing.T) {
 		if err != nil {
 			t.Fatalf("getOrCreateVolume failed: %v", err)
 		}
-		assertReadFileMatches(t, ctx, server2, volumeID, inodeID, payload)
+		// WriteFile metadata was gated behind the un-uploaded pack, so the reopened
+		// volume must not expose chunks referencing the un-uploaded pack (file stays empty).
+		assertReadFileMatches(t, ctx, server2, volumeID, inodeID, nil)
 		backend.failPackPut.Store(false)
 		waitForLocalUploadsComplete(t, volume2)
 		if count := countVolumePacksInBackend(t, ctx, backend, volumeID); count != 1 {

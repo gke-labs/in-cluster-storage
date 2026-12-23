@@ -3980,9 +3980,12 @@ func TestPushDirtyChunksToStaging_DrainAndRetryOnInitialENOSPC(t *testing.T) {
 	}{
 		{name: "default"},
 		{
-			name:          "local",
-			gatePackPut:   true,
-			serverOptions: []controller.ServerOption{controller.WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL)},
+			name:        "local",
+			gatePackPut: true,
+			serverOptions: []controller.ServerOption{
+				controller.WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL),
+				controller.WithServerMetadataDurability(pb.MetadataDurability_BARRIER),
+			},
 		},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {

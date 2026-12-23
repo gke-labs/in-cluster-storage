@@ -119,6 +119,7 @@ func TestIdleVolumeEviction_EvictReopenAndGuards(t *testing.T) {
 		server := NewTestServer(t, NewMemoryBackend(),
 			WithServerClock(clock), WithExclusiveLeaseTTL(10*time.Minute),
 			WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL),
+			WithServerMetadataDurability(pb.MetadataDurability_BARRIER),
 			WithServerSyncCoalesceWindow(time.Hour), WithServerVolumeIdleTimeout(2*time.Minute),
 		)
 		const volumeID = "vol-idle-guards"

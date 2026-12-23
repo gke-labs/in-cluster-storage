@@ -602,6 +602,7 @@ func TestCreateSnapshot_FailsWhenSyncUploadFails(t *testing.T) {
 	server := NewTestServer(t, backend,
 		WithServerSyncCoalesceWindow(10*time.Minute),
 		WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL),
+		WithServerMetadataDurability(pb.MetadataDurability_BARRIER),
 	)
 
 	volumeID := "test-vol-create-snapshot-sync-fail"

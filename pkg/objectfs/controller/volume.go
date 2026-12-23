@@ -279,6 +279,7 @@ type Volume struct {
 	keyRing  *volumeKeyRing
 
 	metadataStream *sds.Writer
+	walGate        atomic.Pointer[gatedWALAppender]
 	// lastCommitSeq holds the highest committed stream sequence number for this volume.
 	// Written only under mu; readable lock-free via atomic load (for example Position).
 	lastCommitSeq atomic.Uint64
@@ -938,8 +939,14 @@ func (v *Volume) putBlobs(ctx context.Context, blobs map[[32]byte]blob.ByteStrea
 	packTime := v.now()
 	blobDurability := v.effective.blobDurability
 	if blobDurability == pb.BlobDurability_BLOB_DURABILITY_NONE || blobDurability == pb.BlobDurability_BLOB_DURABILITY_LOCAL {
-		if err := v.putBlobsLocalLocked(ctx, packTime, blobs, blobDurability); err != nil {
+		packID, err := v.putBlobsLocalLocked(ctx, packTime, blobs, blobDurability)
+		if err != nil {
 			return 0, err
+		}
+		if packID != 0 {
+			if gate := v.walGate.Load(); gate != nil {
+				gate.AddPendingPacks(packID)
+			}
 		}
 		return packTime.UnixNano(), nil
 	}
@@ -1064,14 +1071,14 @@ func openAndHashPackFile(packPath string) (*os.File, string, error) {
 	return file, hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
-func (v *Volume) putBlobsLocalLocked(ctx context.Context, packTime time.Time, blobs map[[32]byte]blob.ByteStream, blobDurability pb.BlobDurability) error {
+func (v *Volume) putBlobsLocalLocked(ctx context.Context, packTime time.Time, blobs map[[32]byte]blob.ByteStream, blobDurability pb.BlobDurability) (uint64, error) {
 	if packTime.UnixNano() < 0 {
-		return fmt.Errorf("pack time %v must not precede the Unix epoch", packTime)
+		return 0, fmt.Errorf("pack time %v must not precede the Unix epoch", packTime)
 	}
 	v.stagingMu.Lock()
 	if err := v.rejectMutationLocked(); err != nil {
 		v.stagingMu.Unlock()
-		return err
+		return 0, err
 	}
 	v.nextPackID++
 	packID := v.nextPackID
@@ -1080,7 +1087,7 @@ func (v *Volume) putBlobsLocalLocked(ctx context.Context, packTime time.Time, bl
 	isLocalDurability := blobDurability == pb.BlobDurability_BLOB_DURABILITY_LOCAL
 	pack, packKey, sealedPath, err := v.buildSealedLocalPackFile(ctx, packID, packTime, blobs, isLocalDurability)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	v.stagingMu.Lock()
@@ -1090,7 +1097,7 @@ func (v *Volume) putBlobsLocalLocked(ctx context.Context, packTime time.Time, bl
 		if removeErr := os.Remove(sealedPath); removeErr != nil && !os.IsNotExist(removeErr) {
 			scoped.Log(ctx).Error(removeErr, "failed removing aborted local pack", "path", sealedPath)
 		}
-		return ErrVolumeStopping
+		return 0, ErrVolumeStopping
 	}
 	state := packLocalOnly
 	if isLocalDurability {
@@ -1111,7 +1118,10 @@ func (v *Volume) putBlobsLocalLocked(ctx context.Context, packTime time.Time, bl
 		v.startPackUploadLocked(packID, blobDurability)
 	}
 	v.stagingMu.Unlock()
-	return nil
+	if isLocalDurability {
+		return packID, nil
+	}
+	return 0, nil
 }
 
 // buildSealedScratchPackFile writes blobs into a sealed v2 packfile at
@@ -1595,14 +1605,31 @@ func (v *Volume) importIndexRegistryLocked(index sds.LocalIndex) error {
 }
 
 func (v *Volume) initMetadataStreamLocked() error {
+	if oldGate := v.walGate.Swap(nil); oldGate != nil {
+		oldGate.Close()
+	}
 	var writerOpts []record.WriterOption
-	appender := sds.NewWALAppender(v.stream, walclient.Local)
+	var appender record.Appender
+	if v.stream != nil {
+		gate := newGatedWALAppender(
+			v.stream,
+			v.waitForPackUploaded,
+			v.triggerBackpressurePackSeal,
+			defaultMaxGatedWALBytes,
+		)
+		v.walGate.Store(gate)
+		appender = gate
+	} else {
+		appender = sds.NewWALAppender(v.stream, walclient.Local)
+	}
 	// If the stream already contains local records, mark the header as emitted to avoid
 	// appending a duplicate stream header mid-stream upon controller restart.
 	// Accepted edge: if all local segments were pruned after S3 ack and the buffer
 	// reports witness 0, a header will be re-emitted at seq N; readers tolerate this.
-	if local, _, _ := v.stream.Watermarks(); local > 0 {
-		writerOpts = append(writerOpts, record.WithStreamHeaderEmitted(true))
+	if v.stream != nil {
+		if local, _, _ := v.stream.Watermarks(); local > 0 {
+			writerOpts = append(writerOpts, record.WithStreamHeaderEmitted(true))
+		}
 	}
 	v.metadataStream = sds.NewWriter(appender, writerOpts...)
 	return nil
@@ -2131,6 +2158,11 @@ func (v *Volume) Stop(ctx context.Context) error {
 	// Wait for metadata durability with no volume lock held, allowing concurrent reads
 	// to proceed while waiting.
 	sequence := v.Position()
+	if gate := v.walGate.Load(); gate != nil {
+		if assigned := gate.AssignedSeq(); assigned > sequence {
+			sequence = assigned
+		}
+	}
 	if err := v.waitForSequence(ctx, sequence); err != nil {
 		return fmt.Errorf("volume %s stop failed to wait for metadata durability: %w", v.volumeID, err)
 	}
@@ -2184,6 +2216,9 @@ func (v *Volume) Close() error {
 	v.mu.Unlock()
 
 	v.closeStagingLocked()
+	if gate := v.walGate.Load(); gate != nil {
+		gate.Close()
+	}
 	v.uploadWaitGroup.Wait()
 
 	v.stagingMu.Lock()
@@ -2221,6 +2256,149 @@ func (v *Volume) Close() error {
 	return firstErr
 }
 
+// waitForLocalGate enforces blob-before-metadata durability ordering for targetSeq:
+//  1. Seal any open local pack blocking <= targetSeq and wait for all blocking
+//     local pack uploads to reach packUploaded in object storage.
+//  2. Wait for the ordered drainer to append all queued WAL records <= targetSeq
+//     into v.stream.
+//
+// Requires no locks held.
+func (v *Volume) waitForLocalGate(ctx context.Context, targetSeq uint64) error {
+	if targetSeq == 0 {
+		return nil
+	}
+	gate := v.walGate.Load()
+	if gate == nil || gate.IsAppended(targetSeq) {
+		return nil
+	}
+
+	blockingPacks, err := gate.BlockingPacksUpTo(targetSeq)
+	if err != nil {
+		return err
+	}
+	if len(blockingPacks) > 0 {
+		if err := v.sealOpenLocalPackIfInSet(ctx, blockingPacks); err != nil {
+			return err
+		}
+		if err := v.waitForLocalPackUploads(ctx, blockingPacks); err != nil {
+			return err
+		}
+	}
+	return gate.WaitAppended(ctx, targetSeq)
+}
+
+// sealOpenLocalPackIfInSet detaches and persists v.activePack if and only if it is
+// non-empty and its pack ID is in packIDs. Requires no locks held.
+func (v *Volume) sealOpenLocalPackIfInSet(ctx context.Context, packIDs []uint64) error {
+	v.stagingMu.Lock()
+	if v.stagingClosed {
+		v.stagingMu.Unlock()
+		return ErrVolumeStopping
+	}
+	shouldSeal := false
+	if v.activePack != nil && v.activePack.Count() > 0 {
+		for _, id := range packIDs {
+			if id == v.activePackID {
+				shouldSeal = true
+				break
+			}
+		}
+	}
+	if !shouldSeal {
+		v.stagingMu.Unlock()
+		return nil
+	}
+	detachedID, detached := v.detachOpenLocalPackLocked()
+	if detached {
+		v.startPackUploadLocked(detachedID, pb.BlobDurability_BLOB_DURABILITY_LOCAL)
+	}
+	v.stagingMu.Unlock()
+	if !detached {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return v.persistLocalPack(ctx, detachedID)
+}
+
+// waitForPackUploaded blocks until packID reaches packUploaded (or is evicted
+// after upload) without prematurely sealing an open activePack.
+// Used by gatedWALAppender's background drainer. Requires no locks held.
+func (v *Volume) waitForPackUploaded(ctx context.Context, packID uint64) error {
+	v.stagingMu.Lock()
+	if v.stagingClosed {
+		v.stagingMu.Unlock()
+		return ErrVolumeStopping
+	}
+	uploadContext := v.uploadContext
+	v.stagingMu.Unlock()
+
+	broadcast := func() {
+		v.stagingMu.Lock()
+		v.syncCond.Broadcast()
+		v.stagingMu.Unlock()
+	}
+	stopCtx := context.AfterFunc(ctx, broadcast)
+	defer stopCtx()
+	stopUploadCtx := context.AfterFunc(uploadContext, broadcast)
+	defer stopUploadCtx()
+
+	v.stagingMu.Lock()
+	defer v.stagingMu.Unlock()
+	for {
+		if v.stagingClosed {
+			return ErrVolumeStopping
+		}
+		if err := uploadContext.Err(); err != nil {
+			return err
+		}
+		info, ok := v.packs[packID]
+		if !ok || info == nil || info.pack == nil {
+			return nil
+		}
+		switch info.state {
+		case packUploaded, packLocalOnly:
+			return nil
+		case packFailed:
+			if info.uploadError != nil {
+				return fmt.Errorf("local pack %d upload failed: %w", packID, info.uploadError)
+			}
+			return fmt.Errorf("local pack %d upload failed", packID)
+		case packNotStarted:
+			// Only kick upload once the pack is no longer the open activePack.
+			if v.activePack == nil || packID != v.activePackID {
+				v.startPackUploadLocked(packID, pb.BlobDurability_BLOB_DURABILITY_LOCAL)
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		v.syncCond.Wait()
+	}
+}
+
+// triggerBackpressurePackSeal detaches any non-empty open local pack and wakes
+// backing-off uploaders so queued WAL backpressure can drain.
+// Safe to call with v.mu held (acquires only v.stagingMu, never blocks on I/O).
+func (v *Volume) triggerBackpressurePackSeal() {
+	v.stagingMu.Lock()
+	if !v.stagingClosed && v.activePack != nil && v.activePack.Count() > 0 {
+		if packID, ok := v.detachOpenLocalPackLocked(); ok {
+			v.startPackUploadLocked(packID, pb.BlobDurability_BLOB_DURABILITY_LOCAL)
+		}
+	}
+	for _, info := range v.packs {
+		if info != nil && info.state == packUploading && info.retryWake != nil {
+			select {
+			case info.retryWake <- struct{}{}:
+			default:
+			}
+		}
+	}
+	v.stagingMu.Unlock()
+}
+
 // makeWaitFn returns a durability wait function for commitSeq using the specified WAL durability.
 // Where code needs a walclient.Level, it is computed from the effective proto value at the point of use.
 // An unspecified or unknown value produces an error from the wait, not a silent "local".
@@ -2231,6 +2409,9 @@ func (v *Volume) makeWaitFn(commitSeq uint64, durability pb.WalDurability) func(
 	return func(waitCtx context.Context) error {
 		level, err := waldurability.ToLevel(durability)
 		if err != nil {
+			return err
+		}
+		if err := v.waitForLocalGate(waitCtx, commitSeq); err != nil {
 			return err
 		}
 		return v.stream.Wait(waitCtx, commitSeq, level, level == walclient.Permanent)
@@ -2267,7 +2448,8 @@ func (v *Volume) Position() uint64 {
 }
 
 // SafeSnapshotPosition returns the highest stream sequence number that is safe to snapshot
-// (no pending transaction and never beyond the Permanent / s3Seq watermark).
+// (no pending transaction, never beyond the highest sequence actually appended to v.stream,
+// and never beyond the Permanent / s3Seq watermark).
 func (v *Volume) SafeSnapshotPosition() uint64 {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
@@ -2276,10 +2458,17 @@ func (v *Volume) SafeSnapshotPosition() uint64 {
 
 func (v *Volume) safeSnapshotPositionLocked() uint64 {
 	snapPos := v.lastCommitSeq.Load()
+	hasUnappended := false
+	if gate := v.walGate.Load(); gate != nil && gate.HasUnappended() {
+		hasUnappended = true
+		if appended := gate.AppendedSeq(); snapPos > appended {
+			snapPos = appended
+		}
+	}
 	_, _, s3Seq := v.stream.Watermarks()
 	if s3Seq > 0 && snapPos > s3Seq {
 		snapPos = s3Seq
-	} else if s3Seq > 0 && snapPos == 0 {
+	} else if s3Seq > 0 && snapPos == 0 && !hasUnappended {
 		snapPos = s3Seq
 	}
 	return snapPos
@@ -2470,6 +2659,11 @@ func (v *Volume) flushOverlayLocked(ctx context.Context) error {
 }
 
 func (v *Volume) checkBackpressureLocked(ctx context.Context) error {
+	if gate := v.walGate.Load(); gate != nil {
+		if err := gate.WaitBackpressure(ctx); err != nil {
+			return err
+		}
+	}
 	if v.metadataView == nil {
 		return nil
 	}
@@ -2488,6 +2682,9 @@ func (v *Volume) recordOverlayTxChangesLocked(tx *sds.Tx) {
 }
 
 func (v *Volume) beginTxLocked(opName string) *sds.Tx {
+	if gate := v.walGate.Load(); gate != nil {
+		gate.ClearPendingPacks()
+	}
 	if v.metadataStream == nil {
 		return nil
 	}
@@ -4720,7 +4917,7 @@ func (v *Volume) uploadPackFile(ctx context.Context, packID uint64, blobDurabili
 	pack := prepared.pack
 	packStream := blob.NewByteStreamFromFile(prepared.file, pack.ByteSize(), false)
 
-	putContext, releaseDEK, dekErr := v.preparePackDEK(putContext)
+	putContext, releaseDEK, dekErr := v.preparePackDEKForUpload(putContext)
 	if dekErr != nil {
 		errutil.CloseAndLog(packStream, "failed pack stream")
 		return prepared.packKey, fmt.Errorf("failed to resolve encryption key for pack %s: %w", prepared.packKey, dekErr)
@@ -5382,15 +5579,12 @@ func (v *Volume) truncateFileAttempt(ctx context.Context, inodeID uint64, size i
 				node.Chunks = make(map[uint32]CachedChunk)
 			}
 
-			for i := range node.Chunks {
-				if int(i) >= newNumChunks {
-					delete(node.Chunks, i)
-					if _, err := tx.Delete(ctx, &pb.FileChunk{Ino: proto.Uint64(node.Row.GetIno()), Index: proto.Uint32(i)}); err != nil {
-						return nil, nil, fmt.Errorf("failed to delete FileChunk row: %w", err)
-					}
-				}
+			var truncatedLastChunk struct {
+				present          bool
+				idx              uint32
+				sha              [32]byte
+				packTimeUnixNano int64
 			}
-
 			if hasLastChunkData {
 				lastIdx := newNumChunks - 1
 				lastChunkLen := size - int64(lastIdx)*cs
@@ -5403,15 +5597,34 @@ func (v *Volume) truncateFileAttempt(ctx context.Context, inodeID uint64, size i
 					if err != nil {
 						return nil, nil, fmt.Errorf("failed to upload truncated chunk: %w", err)
 					}
-					node.Chunks[uint32(lastIdx)] = CachedChunk{Sha256: chunkSha, PackTimeUnixNano: packTimeUnixNano}
-					if _, err := tx.Insert(ctx, &pb.FileChunk{
-						Ino:              proto.Uint64(node.Row.GetIno()),
-						Index:            proto.Uint32(uint32(lastIdx)),
-						Sha256:           sha256Bytes(chunkSha),
-						PackTimeUnixNano: packTimeUnixNano,
-					}); err != nil {
-						return nil, nil, fmt.Errorf("failed to log truncated chunk: %w", err)
+					truncatedLastChunk.present = true
+					truncatedLastChunk.idx = uint32(lastIdx)
+					truncatedLastChunk.sha = chunkSha
+					truncatedLastChunk.packTimeUnixNano = packTimeUnixNano
+				}
+			}
+
+			for i := range node.Chunks {
+				if int(i) >= newNumChunks {
+					delete(node.Chunks, i)
+					if _, err := tx.Delete(ctx, &pb.FileChunk{Ino: proto.Uint64(node.Row.GetIno()), Index: proto.Uint32(i)}); err != nil {
+						return nil, nil, fmt.Errorf("failed to delete FileChunk row: %w", err)
 					}
+				}
+			}
+
+			if truncatedLastChunk.present {
+				node.Chunks[truncatedLastChunk.idx] = CachedChunk{
+					Sha256:           truncatedLastChunk.sha,
+					PackTimeUnixNano: truncatedLastChunk.packTimeUnixNano,
+				}
+				if _, err := tx.Insert(ctx, &pb.FileChunk{
+					Ino:              proto.Uint64(node.Row.GetIno()),
+					Index:            proto.Uint32(truncatedLastChunk.idx),
+					Sha256:           sha256Bytes(truncatedLastChunk.sha),
+					PackTimeUnixNano: truncatedLastChunk.packTimeUnixNano,
+				}); err != nil {
+					return nil, nil, fmt.Errorf("failed to log truncated chunk: %w", err)
 				}
 			}
 
@@ -5641,12 +5854,53 @@ func (v *Volume) punchHoleAttempt(ctx context.Context, inodeID uint64, offset, l
 				node.Chunks = make(map[uint32]CachedChunk)
 			}
 
-			// Writes: delete fully covered chunks; zero and re-put partially covered chunks.
+			type punchedBoundaryChunk struct {
+				idx              uint32
+				sha              [32]byte
+				packTimeUnixNano int64
+			}
+			var modifiedChunks []punchedBoundaryChunk
 			for i := firstChunk; i <= lastChunk; i++ {
 				cStart := i * cs
 				cEnd := cStart + cs
 				fullyCovered := punchStart <= cStart && punchEnd >= cEnd
+				if fullyCovered {
+					continue
+				}
+				if chunkData, exists := partialData[uint32(i)]; exists && len(chunkData) > 0 {
+					overlapStart := punchStart - cStart
+					if overlapStart < 0 {
+						overlapStart = 0
+					}
+					overlapEnd := punchEnd - cStart
+					if overlapEnd > int64(len(chunkData)) {
+						overlapEnd = int64(len(chunkData))
+					}
+					if overlapEnd > overlapStart {
+						for b := overlapStart; b < overlapEnd; b++ {
+							chunkData[b] = 0
+						}
+						chunkSha := sha256.Sum256(chunkData)
+						packTimeUnixNano, err := v.putBlobs(ctx, map[[32]byte]blob.ByteStream{
+							chunkSha: blob.NewByteStreamFromBytes(chunkData),
+						})
+						if err != nil {
+							return nil, nil, fmt.Errorf("failed to upload modified chunk %d: %w", i, err)
+						}
+						modifiedChunks = append(modifiedChunks, punchedBoundaryChunk{
+							idx:              uint32(i),
+							sha:              chunkSha,
+							packTimeUnixNano: packTimeUnixNano,
+						})
+					}
+				}
+			}
 
+			// Writes: delete fully covered chunks; insert modified partially covered chunks.
+			for i := firstChunk; i <= lastChunk; i++ {
+				cStart := i * cs
+				cEnd := cStart + cs
+				fullyCovered := punchStart <= cStart && punchEnd >= cEnd
 				if fullyCovered {
 					if _, exists := node.Chunks[uint32(i)]; exists {
 						delete(node.Chunks, uint32(i))
@@ -5657,38 +5911,17 @@ func (v *Volume) punchHoleAttempt(ctx context.Context, inodeID uint64, offset, l
 							return nil, nil, fmt.Errorf("failed to delete FileChunk row %d: %w", i, err)
 						}
 					}
-				} else {
-					if chunkData, exists := partialData[uint32(i)]; exists && len(chunkData) > 0 {
-						overlapStart := punchStart - cStart
-						if overlapStart < 0 {
-							overlapStart = 0
-						}
-						overlapEnd := punchEnd - cStart
-						if overlapEnd > int64(len(chunkData)) {
-							overlapEnd = int64(len(chunkData))
-						}
-						if overlapEnd > overlapStart {
-							for b := overlapStart; b < overlapEnd; b++ {
-								chunkData[b] = 0
-							}
-							chunkSha := sha256.Sum256(chunkData)
-							packTimeUnixNano, err := v.putBlobs(ctx, map[[32]byte]blob.ByteStream{
-								chunkSha: blob.NewByteStreamFromBytes(chunkData),
-							})
-							if err != nil {
-								return nil, nil, fmt.Errorf("failed to upload modified chunk %d: %w", i, err)
-							}
-							node.Chunks[uint32(i)] = CachedChunk{Sha256: chunkSha, PackTimeUnixNano: packTimeUnixNano}
-							if _, err := tx.Insert(ctx, &pb.FileChunk{
-								Ino:              proto.Uint64(node.Row.GetIno()),
-								Index:            proto.Uint32(uint32(i)),
-								Sha256:           sha256Bytes(chunkSha),
-								PackTimeUnixNano: packTimeUnixNano,
-							}); err != nil {
-								return nil, nil, fmt.Errorf("failed to log modified chunk %d: %w", i, err)
-							}
-						}
-					}
+				}
+			}
+			for _, mc := range modifiedChunks {
+				node.Chunks[mc.idx] = CachedChunk{Sha256: mc.sha, PackTimeUnixNano: mc.packTimeUnixNano}
+				if _, err := tx.Insert(ctx, &pb.FileChunk{
+					Ino:              proto.Uint64(node.Row.GetIno()),
+					Index:            proto.Uint32(mc.idx),
+					Sha256:           sha256Bytes(mc.sha),
+					PackTimeUnixNano: mc.packTimeUnixNano,
+				}); err != nil {
+					return nil, nil, fmt.Errorf("failed to log modified chunk %d: %w", mc.idx, err)
 				}
 			}
 
@@ -7103,11 +7336,17 @@ func (v *Volume) restoreSnapshotLocked(ctx context.Context) (initialized bool, e
 	}
 
 	// 1. Check if local index is already open or existing, and not stale compared to remote snapshot
+	// or ahead of v.stream's local watermark.
 	isRemoteWAL := v.stream.ReplicationLevel() > walclient.Local
+	discardLocalIndex := false
 	if !isRemoteWAL {
+		localWALHead, _, _ := v.stream.Watermarks()
 		if v.metadataView != nil {
 			pos := v.metadataView.Position()
-			if pos > 0 && pos >= remoteSnapPos {
+			if pos > localWALHead {
+				klog.Infof("Volume %s: local SQLite metadata index is ahead of local WAL watermark (local pos %d > WAL head %d); rebuilding", v.volumeID, pos, localWALHead)
+				discardLocalIndex = true
+			} else if pos > 0 && pos >= remoteSnapPos {
 				snapPos = pos
 				initialized = true
 				source = "local"
@@ -7115,7 +7354,11 @@ func (v *Volume) restoreSnapshotLocked(ctx context.Context) (initialized bool, e
 		} else if v.localStorageDir != "" {
 			localIdx, found, err := v.indexFactory.OpenLocal(ctx, v.streamID.String(), v.localStorageDir)
 			if err == nil && found && localIdx != nil {
-				if localIdx.Position() >= remoteSnapPos {
+				if localIdx.Position() > localWALHead {
+					klog.Infof("Volume %s: local SQLite metadata index on disk is ahead of local WAL watermark (local pos %d > WAL head %d); rebuilding", v.volumeID, localIdx.Position(), localWALHead)
+					errutil.CloseAndLog(localIdx, "ahead local index")
+					discardLocalIndex = true
+				} else if localIdx.Position() >= remoteSnapPos {
 					if err := v.initMetadataViewLocked(ctx, localIdx); err != nil {
 						return false, fmt.Errorf("failed to init metadata view from local index: %w", err)
 					}
@@ -7157,7 +7400,7 @@ func (v *Volume) restoreSnapshotLocked(ctx context.Context) (initialized bool, e
 	}
 
 	if !initialized {
-		if isRemoteWAL {
+		if isRemoteWAL || discardLocalIndex {
 			if v.metadataView != nil {
 				errutil.CloseAndLog(v.metadataView, "metadata view")
 				v.metadataView = nil
@@ -7455,7 +7698,13 @@ func (v *Volume) lockForSnapshotPublishLocked(ctx context.Context, uploadLocalOn
 			hasOpenPack := v.activePack != nil && v.activePack.Count() > 0
 			pendingPackIDs := v.pendingLocalPackIDsLocked()
 			v.stagingMu.Unlock()
-			if !hasOpenPack && len(pendingPackIDs) == 0 {
+			gate := v.walGate.Load()
+			hasQueuedWAL := gate != nil && gate.HasPending()
+			var targetWALSeq uint64
+			if hasQueuedWAL {
+				targetWALSeq = gate.AssignedSeq()
+			}
+			if !hasOpenPack && len(pendingPackIDs) == 0 && !hasQueuedWAL {
 				return nil
 			}
 			v.mu.Unlock()
@@ -7467,6 +7716,11 @@ func (v *Volume) lockForSnapshotPublishLocked(ctx context.Context, uploadLocalOn
 			if len(pendingPackIDs) > 0 {
 				if err := v.waitForLocalPackUploads(ctx, pendingPackIDs); err != nil {
 					return fmt.Errorf("failed waiting for local pack uploads before snapshot: %w", err)
+				}
+			}
+			if hasQueuedWAL {
+				if err := v.waitForLocalGate(ctx, targetWALSeq); err != nil {
+					return fmt.Errorf("failed draining queued WAL records before snapshot: %w", err)
 				}
 			}
 		case pb.BlobDurability_BLOB_DURABILITY_NONE:
@@ -7995,6 +8249,9 @@ func (v *Volume) RestoreSnapshot(ctx context.Context, snapshotName string) (*pb.
 // writeRestoreRecord restores the filesystem state under locks and returns the new snapshot info and restore sequence.
 // Takes stagingMu (temporarily), snapshotMu, and v.mu.
 func (v *Volume) writeRestoreRecord(ctx context.Context, snapshotName string) (*pb.SnapshotInfo, uint64, error) {
+	if gate := v.walGate.Load(); gate != nil {
+		gate.DiscardPending()
+	}
 	v.stagingMu.Lock()
 	if err := v.resetStagingDirLocked(ctx); err != nil {
 		v.stagingMu.Unlock()
@@ -8007,6 +8264,9 @@ func (v *Volume) writeRestoreRecord(ctx context.Context, snapshotName string) (*
 
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if gate := v.walGate.Load(); gate != nil {
+		gate.DiscardPending()
+	}
 	v.contentGenEpoch++
 	v.inodeContentGen = nil
 

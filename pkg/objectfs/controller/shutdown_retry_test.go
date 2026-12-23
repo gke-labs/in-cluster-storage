@@ -90,6 +90,7 @@ func setupShutdownRetryVolume(t *testing.T, backend ObjectStorageBackend) (*Serv
 	ctx := t.Context()
 	server := NewTestServer(t, backend,
 		WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL),
+		WithServerMetadataDurability(pb.MetadataDurability_BARRIER),
 		WithServerSyncCoalesceWindow(10*time.Minute),
 	)
 	volume, err := server.getOrCreateVolume(ctx, "test-vol")

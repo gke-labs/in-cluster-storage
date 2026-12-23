@@ -90,7 +90,10 @@ func TestSync_WaitsForInFlightUpload(t *testing.T) {
 	gateRelease := make(chan struct{})
 	backend := newRecordingBackend(NewMemoryBackend())
 	backend.setGate(gateEntered, gateRelease)
-	server := NewTestServer(t, backend, WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL))
+	server := NewTestServer(t, backend,
+		WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL),
+		WithServerMetadataDurability(pb.MetadataDurability_BARRIER),
+	)
 	defer func() {
 		if closeError := server.Close(); closeError != nil {
 			t.Errorf("server.Close failed: %v", closeError)
@@ -176,6 +179,7 @@ func TestSync_FailedBackgroundUploadRetriedBySync(t *testing.T) {
 		backend := newRecordingBackend(NewMemoryBackend())
 		server := NewTestServer(t, backend,
 			WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL),
+			WithServerMetadataDurability(pb.MetadataDurability_BARRIER),
 			WithServerSyncCoalesceWindow(time.Hour),
 		)
 		defer func() {
@@ -229,6 +233,7 @@ func TestSync_FailedBackgroundUploadRetriedBySync(t *testing.T) {
 		backend := newRecordingBackend(NewMemoryBackend())
 		server := NewTestServer(t, backend,
 			WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_LOCAL),
+			WithServerMetadataDurability(pb.MetadataDurability_BARRIER),
 			WithServerSyncCoalesceWindow(time.Hour),
 		)
 		defer func() {
