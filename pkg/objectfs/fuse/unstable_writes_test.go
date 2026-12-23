@@ -322,4 +322,30 @@ func TestObjectFSUnstableReplay(t *testing.T) {
 			t.Fatalf("overflow replay mismatch: fsyncs=%d lenA=%d lenB=%d", fsyncs, len(gotA), len(gotB))
 		}
 	})
+
+	t.Run("RestoredEventDiscardsUnstable", func(t *testing.T) {
+		const inode uint64 = 40
+		payload := bytes.Repeat([]byte("R"), int(DefaultChunkSize))
+		controller := newFakeUnstableController(1)
+		cache := NewNodeCache(4 * 1024 * 1024)
+		filesystem := NewObjectFS(controller, "vol-restore-discard", cache)
+
+		filesystem.Write(t.Context(), &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: inode}}, payload)
+		filesystem.Flush(t.Context(), &fuse.FlushIn{InHeader: fuse.InHeader{NodeId: inode}})
+		if !cache.HasUnstableChunks(inode) {
+			t.Fatal("expected unstable chunks retained after Flush")
+		}
+
+		handleWatchEvent(t.Context(), &pb.WatchVolumeResponse{
+			EventType:      pb.WatchEventType_EVENT_RESTORED,
+			StreamPosition: 50,
+		}, cache, []*ObjectFS{filesystem})
+
+		if cache.HasUnstableChunks(inode) {
+			t.Fatal("expected unstable chunks discarded after EVENT_RESTORED")
+		}
+		if _, ok := cache.Get(inode); ok {
+			t.Fatal("expected restored inode to be evicted from NodeCache after EVENT_RESTORED")
+		}
+	})
 }

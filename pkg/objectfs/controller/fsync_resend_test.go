@@ -61,7 +61,7 @@ func startResendTest(t *testing.T) (*unavailablePutBackend, pb.ObjectFSControlle
 		ObjectStorageBackend: NewMemoryBackend(),
 		putFailed:            make(chan struct{}, 1),
 	}
-	server := NewTestServer(t, backend)
+	server := NewTestServer(t, backend, WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE))
 	t.Cleanup(func() { backend.unavailable.Store(false) })
 
 	listener := bufconn.Listen(1024 * 1024)

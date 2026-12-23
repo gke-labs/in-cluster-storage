@@ -457,7 +457,7 @@ func TestFileChunk_RecordsPackTime(t *testing.T) {
 		}
 		return message.(*pb.FileChunk).GetPackTimeUnixNano()
 	}
-	latestPackKeyTime := func(wantCount int) int64 {
+	latestPackKeyRange := func(wantCount int) (int64, int64) {
 		t.Helper()
 		var entries []blob.ObjectEntry
 		for entry, err := range backend.ListObjects(ctx, "", "packs/"+volumeID+"/") {
@@ -469,14 +469,15 @@ func TestFileChunk_RecordsPackTime(t *testing.T) {
 		if len(entries) != wantCount {
 			t.Fatalf("ListObjects packs = %d; want %d", len(entries), wantCount)
 		}
-		var nanoseconds int64
-		if _, err := fmt.Sscanf(strings.TrimPrefix(entries[wantCount-1].Key, "packs/"+volumeID+"/"), "%d-", &nanoseconds); err != nil {
-			t.Fatalf("parse pack time from %q: %v", entries[wantCount-1].Key, err)
+		name := strings.TrimPrefix(entries[wantCount-1].Key, "packs/"+volumeID+"/")
+		first, last, _, ok := blob.ParsePackFileName(name)
+		if !ok {
+			t.Fatalf("parse pack time range from %q", entries[wantCount-1].Key)
 		}
-		return nanoseconds
+		return first, last
 	}
 
-	// 1. Write + Fsync of a packed chunk records the exact seal time in the pack's key.
+	// 1. Write + Fsync of a packed chunk records a pack time within the pack key's [first, last] range.
 	response, err := testCreateFile(ctx, server, volumeID, "/packed.bin", 0644, nil, 0, 0)
 	if err != nil || response.GetError() != 0 {
 		t.Fatalf("CreateFile /packed.bin failed: err=%v code=%v", err, response.GetError())
@@ -488,8 +489,9 @@ func TestFileChunk_RecordsPackTime(t *testing.T) {
 	if err := volume.Fsync(ctx, packedIno); err != nil {
 		t.Fatalf("Fsync failed: %v", err)
 	}
-	if got, want := readPackTime(packedIno), latestPackKeyTime(1); got != want || got == 0 {
-		t.Fatalf("packed chunk PackTimeUnixNano = %d, want %d", got, want)
+	firstTime, lastTime := latestPackKeyRange(1)
+	if got := readPackTime(packedIno); got == 0 || got < firstTime || got > lastTime {
+		t.Fatalf("packed chunk PackTimeUnixNano = %d, want in [%d, %d]", got, firstTime, lastTime)
 	}
 
 	// 2. Inline file carries no pack time.
@@ -508,14 +510,15 @@ func TestFileChunk_RecordsPackTime(t *testing.T) {
 		t.Fatalf("inline chunk PackTimeUnixNano = %d, want 0", got)
 	}
 	// Inline WriteFile must not upload a packfile to object storage.
-	_ = latestPackKeyTime(1)
+	_, _ = latestPackKeyRange(1)
 
-	// 3. CreateFile records the exact pack key time for a packed chunk.
+	// 3. CreateFile records the pack key time range for a packed chunk.
 	if response, err = testCreateFile(ctx, server, volumeID, "/create-packed.bin", 0644, bytes.Repeat([]byte("P"), 6*1024), 0, 0); err != nil || response.GetError() != 0 {
 		t.Fatalf("CreateFile /create-packed.bin failed: err=%v code=%v", err, response.GetError())
 	}
-	if got, want := readPackTime(response.GetAttr().GetInode().GetIno()), latestPackKeyTime(2); got != want || got == 0 {
-		t.Fatalf("CreateFile packed chunk PackTimeUnixNano = %d, want %d", got, want)
+	firstTime, lastTime = latestPackKeyRange(2)
+	if got := readPackTime(response.GetAttr().GetInode().GetIno()); got == 0 || got < firstTime || got > lastTime {
+		t.Fatalf("CreateFile packed chunk PackTimeUnixNano = %d, want in [%d, %d]", got, firstTime, lastTime)
 	}
 }
 

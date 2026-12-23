@@ -817,6 +817,9 @@ func createAndWriteFile(t *testing.T, ctx context.Context, server *Server, volum
 	if writeResponse, err := server.WriteFile(ctx, &pb.WriteFileRequest{VolumeId: volumeID, Inode: inode, Offset: 0, Data: data}); err != nil || writeResponse.GetError() != 0 {
 		t.Fatalf("WriteFile(%s): err=%v code=%d", name, err, writeResponse.GetError())
 	}
+	if fsyncResponse, err := server.Fsync(ctx, &pb.FsyncRequest{VolumeId: volumeID, Inode: inode, Blocking: true}); err != nil || fsyncResponse.GetError() != 0 {
+		t.Fatalf("Fsync(%s): err=%v code=%d", name, err, fsyncResponse.GetError())
+	}
 	return inode
 }
 

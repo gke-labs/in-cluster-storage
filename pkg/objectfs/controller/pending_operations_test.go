@@ -54,7 +54,11 @@ func TestTruncateDuringInFlightSync(t *testing.T) {
 			bufferTest, _ := streamservertest.Start(ctx, t, streamservertest.WithBackend(backend))
 			volumeID := "truncate-inflight-" + testCase.name
 			openVolume := func() (*Server, *Volume) {
-				server := NewTestServer(t, backend, WithServerWAL(t.TempDir(), bufferTest.Target, walclient.Witness), WithServerWALDialOptions(bufferTest.DialOpts...))
+				server := NewTestServer(t, backend,
+					WithServerWAL(t.TempDir(), bufferTest.Target, walclient.Witness),
+					WithServerWALDialOptions(bufferTest.DialOpts...),
+					WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE),
+				)
 				volume, err := server.getOrCreateVolume(ctx, volumeID)
 				must(err)
 				return server, volume
@@ -114,7 +118,7 @@ func TestSetAttrDuringInFlightSyncAndMonotonicCtime(t *testing.T) {
 	release := sync.OnceFunc(func() { close(gateRelease) })
 	defer release()
 
-	server := NewTestServer(t, backend)
+	server := NewTestServer(t, backend, WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE))
 	volume, err := server.getOrCreateVolume(ctx, "setattr-inflight")
 	if err != nil {
 		t.Fatalf("getOrCreateVolume failed: %v", err)

@@ -168,7 +168,11 @@ func TestStagedChunks_RenameOverStagedTargetDropsData(t *testing.T) {
 func TestStagedChunks_SyncSkipsInodeDeletedDuringUpload(t *testing.T) {
 	ctx := t.Context()
 	backend := newRecordingBackend(NewMemoryBackend())
-	server, volume := newStagedDropVolume(t, backend)
+	server := NewTestServer(t, backend, WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE))
+	volume, err := server.getOrCreateVolume(ctx, "test-vol")
+	if err != nil {
+		t.Fatalf("getOrCreateVolume failed: %v", err)
+	}
 
 	victimInodeID := createClosedFile(t, server, volume, "/victim.bin")
 	survivorInodeID := createClosedFile(t, server, volume, "/survivor.bin")

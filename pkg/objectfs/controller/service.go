@@ -704,7 +704,7 @@ func NewServer(backend ObjectStorageBackend, opts ...ServerOption) (*Server, err
 		metadata: serverMetadataConfig{
 			defaultDurability: pb.MetadataDurability_OPERATION,
 		},
-		defaultBlobDurability: pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE,
+		defaultBlobDurability: pb.BlobDurability_BLOB_DURABILITY_LOCAL,
 		diskLimits: serverDiskLimits{
 			maxStagingBytes:      DefaultMaxLocalStagingBytes,
 			packCacheTargetBytes: DefaultLocalPackCacheTargetBytes,

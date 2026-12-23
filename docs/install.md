@@ -199,20 +199,14 @@ For multi-node failure safety, durability should remain set to `witness` (defaul
 | `witness` *(Default)* | Acknowledged after synchronous replication to the remote `streamserver` service. | **Crash Safe:** Survives controller restarts on the same node with local WAL cache intact. When the controller starts on a new node without local WAL history, recovery relies on published object storage snapshots; remote stream catch-up across node moves is tracked in [#185](https://github.com/gke-labs/in-cluster-storage/issues/185). | Standard production workloads requiring sub-millisecond latency and multi-pod crash safety. |
 | `permanent` | Acknowledged after flushing and committing WAL segments to cloud object storage (GCS/S3). | **Disaster Safe:** Survives total cluster loss; all data is durably written to cloud object storage. | High-value data, archive outputs, and financial/audit logs. |
 
-### Write Modes & Synchronization Guarantees
+### Write, `close(2)`, and `fsync(2)` Durability Model (`blob-durability`)
 
-ObjectFS supports three client write modes:
+By default (`objectfs-standard`, `blob-durability: local`, `metadata-durability: operation`):
 
-1. **`FSYNC` (Default):**
-   - File writes are buffered in client node memory (`NodeCache`).
-   - Synchronously transmitted to the controller and flushed to the WAL on `fsync(2)`, `fdatasync(2)`, or `close(2)`.
-   - Guarantees POSIX compliance for transactional databases and applications relying on fsync.
-2. **`LAZY`:**
-   - Writes are buffered asynchronously in node cache and flushed in background batches.
-   - Maximizes throughput and minimizes network round-trips for batch processing, compilation caches, and scratch storage.
-3. **`EAGER`:**
-   - Every `write(2)` syscall is streamed immediately to the central controller memory and change-log.
-   - Provides immediate cross-node visibility for collaborative multi-writer workloads.
+1. **Namespace & inline operations** (`Create`, `Mkdir`, `Rename`, `Unlink`, small inline files) commit immediately to the WAL stream at the volume's `wal-durability` level (~1–2 ms with `witness`).
+2. **File writes & `close(2)`** buffer in `NodeCache` on the node daemon and flush to the controller via `WriteFile` on `close(2)` (or cache pressure / periodic flush). The controller appends chunks to a locally fsynced packfile and holds the corresponding `FileChunk`/`Inode` WAL commit in memory until background pack upload to S3/GCS completes (strict **blob-before-metadata** ordering — zero dangling blobs even on controller PVC loss). Live FUSE clients retain unacknowledged chunks in a bounded active window and automatically replay them if the controller crashes and restarts.
+3. **`fsync(2)` / `fdatasync(2)`** is the end-to-end durability barrier: FUSE flushes any remaining dirty buffers and the controller seals the open local pack, waits for S3/GCS upload completion, commits the held metadata to the WAL, and waits for `wal-durability`.
+4. **Synchronous object-store opt-in (`objectfs-sync-on-close`):** Workloads that require every `WriteFile`/`close(2)` to upload blobs directly to S3/GCS before returning can use the `objectfs-sync-on-close` StorageClass (`parameters: blob-durability: object-store`). For full details, see [ObjectFS Durability Configuration](objectfs.md#4-durability-configuration-blob-durability-metadata-durability-wal-durability).
 
 ---
 

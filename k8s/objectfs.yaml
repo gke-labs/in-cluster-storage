@@ -603,6 +603,20 @@ metadata:
 provisioner: objectfs.labs.gke.io
 volumeBindingMode: Immediate
 reclaimPolicy: Delete
+# Defaults: blob-durability: local (ordered local pack writeback + FUSE active-window replay),
+# metadata-durability: operation, wal-durability: witness.
+
+---
+
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: objectfs-sync-on-close
+provisioner: objectfs.labs.gke.io
+volumeBindingMode: Immediate
+reclaimPolicy: Delete
+parameters:
+  blob-durability: object-store
 
 ---
 

@@ -401,7 +401,10 @@ func TestSealedPackRecovery_FailedObjectStoreUploadNotPreserved(t *testing.T) {
 	volumeID := "vol-failed-object-store-upload"
 	payload := bytes.Repeat([]byte("failed-upload-chunk-"), 5000)
 
-	server1 := NewTestServer(t, rejectingBackend, WithServerMetadataDir(metadataDirectory))
+	server1 := NewTestServer(t, rejectingBackend,
+		WithServerMetadataDir(metadataDirectory),
+		WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE),
+	)
 	volume1, err := server1.getOrCreateVolume(ctx, volumeID)
 	if err != nil {
 		t.Fatalf("getOrCreateVolume(server1): %v", err)

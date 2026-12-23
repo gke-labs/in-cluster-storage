@@ -357,7 +357,7 @@ func TestTruncateAndPunchHoleAttempts_NoMutationWhenBlobsMissing(t *testing.T) {
 			ctx := t.Context()
 			volumeID := "no-mutation-" + testCase.name
 			server, volume, _, targetInode, _ := setupEvictedLockTestFile(t, volumeID, testCase.initialSize)
-			if err := writeTestFile(ctx, server, volumeID, targetInode, testCase.stageOffset, []byte("STAGED"), false); err != nil {
+			if err := writeTestFile(ctx, server, volumeID, targetInode, testCase.stageOffset, []byte("STAGED"), true); err != nil {
 				t.Fatal(err)
 			}
 

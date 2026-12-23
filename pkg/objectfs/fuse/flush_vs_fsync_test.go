@@ -25,6 +25,7 @@ import (
 	"time"
 
 	pb "github.com/gke-labs/in-cluster-storage/pkg/api/objectfs/v1alpha1"
+	"github.com/gke-labs/in-cluster-storage/pkg/objectfs/controller"
 	"github.com/hanwen/go-fuse/v2/fuse"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
@@ -191,11 +192,14 @@ func TestFlushInvalidatesManifestBeforeEvictionAndServesFreshRead(t *testing.T) 
 	}
 	rawFS.SetDiskBlobCache(diskCache)
 
-	// Write a multi-chunk file v1, flush (evicting RAM), then Read to populate fs.manifests + diskCache.
+	// Write a multi-chunk file v1, flush+fsync (evicting RAM once durable), then Read to populate fs.manifests + diskCache.
 	v1 := bytes.Repeat([]byte("A"), 2*int(DefaultChunkSize))
 	inode, fh := createDirtyTestFile(t, rawFS, "manifest.bin", v1)
 	if status := rawFS.Flush(nil, &fuse.FlushIn{InHeader: fuse.InHeader{NodeId: inode}, Fh: fh}); status != fuse.OK {
 		t.Fatalf("Flush v1 failed: %v", status)
+	}
+	if status := rawFS.Fsync(nil, &fuse.FsyncIn{InHeader: fuse.InHeader{NodeId: inode}, Fh: fh}); status != fuse.OK {
+		t.Fatalf("Fsync v1 failed: %v", status)
 	}
 
 	readBuf := make([]byte, len(v1))
@@ -221,7 +225,7 @@ func TestFlushInvalidatesManifestBeforeEvictionAndServesFreshRead(t *testing.T) 
 		t.Fatalf("expected manifest to be cached after Read v1")
 	}
 
-	// Overwrite with v2 and flush. Manifest must be invalidated before marking clean/evicting.
+	// Overwrite with v2 and flush. Manifest must be invalidated immediately on Flush without issuing Fsync.
 	v2 := bytes.Repeat([]byte("B"), 2*int(DefaultChunkSize))
 	traceClient.reset()
 	if written, st := rawFS.Write(nil, &fuse.WriteIn{
@@ -242,13 +246,18 @@ func TestFlushInvalidatesManifestBeforeEvictionAndServesFreshRead(t *testing.T) 
 	if hasManifestAfterFlush {
 		t.Fatalf("expected cached manifest to be invalidated on Flush")
 	}
-	if _, inRAM := cache.Get(inode); inRAM {
-		t.Fatalf("expected clean RAM entry to be evicted when DiskBlobCache is enabled")
-	}
 
 	_, _, fsyncs := traceClient.snapshot()
 	if len(fsyncs) != 0 {
 		t.Fatalf("expected 0 Fsync RPCs during Flush v2, got %d", len(fsyncs))
+	}
+
+	// Once Fsync confirms durability, the clean RAM entry is evicted when DiskBlobCache is enabled.
+	if status := rawFS.Fsync(nil, &fuse.FsyncIn{InHeader: fuse.InHeader{NodeId: inode}, Fh: fh}); status != fuse.OK {
+		t.Fatalf("Fsync v2 failed: %v", status)
+	}
+	if _, inRAM := cache.Get(inode); inRAM {
+		t.Fatalf("expected clean RAM entry to be evicted after Fsync when DiskBlobCache is enabled")
 	}
 
 	// Read must now serve v2, never stale v1 from manifest/diskCache.
@@ -545,7 +554,7 @@ func TestMetadataOpsFlushDirtyInodeBeforeMutating(t *testing.T) {
 }
 
 func TestWriteDirtyOverflowFlushesWithoutFsync(t *testing.T) {
-	baseClient, cleanup := createTestClient(t)
+	baseClient, cleanup := createTestClient(t, controller.WithServerBlobDurability(pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE))
 	defer cleanup()
 
 	traceClient := &rpcTraceClient{ObjectFSControllerClient: baseClient}

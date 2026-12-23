@@ -19,7 +19,7 @@ Upgrade workloads in `kube-objectfs-system` in the following order, waiting for 
    - Expect a brief write pause while `objectfs-controller` reconnects its WAL streams and reconciles stream epochs.
    - If upgrading from pre-versioned WAL segments, pass `--accept-unversioned-segments` per [Compatibility](../objectfs.md#compatibility).
 2. **`objectfs-controller` (`StatefulSet`):**
-   - On `SIGTERM`, the controller drains every volume in a loop—sealing open local packs, completing pending `blob-durability: local` uploads, and flushing metadata WAL durability—bounded per attempt by `--shutdown-timeout` (default `20s`) before closing and exiting.
+   - On `SIGTERM`, the controller drains every volume in a loop—sealing open local packs, completing pending `blob-durability: local` uploads, committing held writeback metadata, and flushing metadata WAL durability—bounded per attempt by `--shutdown-timeout` (default `20s`) before closing and exiting. If the controller terminates abruptly (e.g., `kill -9` or OOM) before draining, live FUSE clients detect the new controller `write_verifier` and automatically replay their active window of unacknowledged writes on reconnect.
    - If upgrading across a format transition with legacy unversioned artifacts, pass `--accept-unversioned-segments` per [Compatibility](../objectfs.md#compatibility). For KEK rotation during maintenance, follow [Disaster Recovery & Key Rotation Runbook](disaster-recovery.md).
 3. **`objectfs-node-daemon` (`DaemonSet`):**
    - Supports live rolling restarts while keeping FUSE mounts serving via `objectfs-fuse-holder`.

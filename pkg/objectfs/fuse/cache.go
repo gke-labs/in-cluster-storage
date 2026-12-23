@@ -1169,6 +1169,27 @@ func (c *NodeCache) EvictIfClean(inode uint64) {
 	}
 }
 
+// DiscardAllUnstable drops all retained unstable chunks across all inodes,
+// e.g. when a volume is restored in-place to a snapshot and the controller has
+// discarded pre-restore unstable writes.
+func (c *NodeCache) DiscardAllUnstable() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	for ino, entry := range c.entries {
+		if len(entry.UnstableChunks) == 0 {
+			continue
+		}
+		for idx := range entry.UnstableChunks {
+			if chunk, ok := entry.Chunks[idx]; ok {
+				c.unstableBytes -= int64(len(chunk))
+			}
+		}
+		entry.UnstableChunks = nil
+		c.nextGenerationLocked(ino)
+	}
+}
+
 func (c *NodeCache) InvalidateAllClean() {
 	c.mu.Lock()
 	defer c.mu.Unlock()

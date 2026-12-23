@@ -54,10 +54,10 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-func createTestClient(t *testing.T) (pb.ObjectFSControllerClient, func()) {
+func createTestClient(t *testing.T, opts ...controller.ServerOption) (pb.ObjectFSControllerClient, func()) {
 	lis := bufconn.Listen(1024 * 1024)
 	grpcServer := grpc.NewServer()
-	server := controllertest.NewTestServer(controller.NewMemoryBackend())
+	server := controllertest.NewTestServer(controller.NewMemoryBackend(), opts...)
 	pb.RegisterObjectFSControllerServer(grpcServer, server)
 
 	go func() {
@@ -7602,6 +7602,32 @@ func TestCloseToOpen_TwoNodeReaderCacheInvalidation(t *testing.T) {
 		}
 	}
 	fsB.Release(nil, &fuse.ReleaseIn{InHeader: fuse.InHeader{NodeId: ino16m}, Fh: openOutB16_2.Fh})
+
+	// Overwrite first 128 KiB on fsA without Fsync while fsB already cached the previous bytes;
+	// fsB's immediate Open must invalidate its cached chunks even while the write is still unstable.
+	overwrite := bytes.Repeat([]byte("Z"), 128*1024)
+	if _, st := fsA.Write(nil, &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: ino16m}, Offset: 0}, overwrite); st != fuse.OK {
+		t.Fatalf("fsA overwrite failed: %v", st)
+	}
+	if st := fsA.Flush(nil, &fuse.FlushIn{InHeader: fuse.InHeader{NodeId: ino16m}}); st != fuse.OK {
+		t.Fatalf("fsA overwrite Flush failed: %v", st)
+	}
+	var openOutB16_3 fuse.OpenOut
+	if st := fsB.Open(nil, &fuse.OpenIn{InHeader: fuse.InHeader{NodeId: ino16m}}, &openOutB16_3); st != fuse.OK {
+		t.Fatalf("fsB Open after overwrite failed: %v", st)
+	}
+	if openOutB16_3.OpenFlags&fuse.FOPEN_KEEP_CACHE != 0 {
+		t.Fatalf("expected FOPEN_KEEP_CACHE cleared when inode has unstable writes")
+	}
+	overBuf := make([]byte, len(overwrite))
+	overRes, st := fsB.Read(nil, &fuse.ReadIn{InHeader: fuse.InHeader{NodeId: ino16m}, Fh: openOutB16_3.Fh, Offset: 0, Size: uint32(len(overBuf))}, overBuf)
+	if st != fuse.OK {
+		t.Fatalf("fsB Read after overwrite failed: %v", st)
+	}
+	if got, _ := overRes.Bytes(overBuf); !bytes.Equal(got, overwrite) {
+		t.Fatalf("fsB Read after unstable overwrite returned stale data")
+	}
+	fsB.Release(nil, &fuse.ReleaseIn{InHeader: fuse.InHeader{NodeId: ino16m}, Fh: openOutB16_3.Fh})
 }
 
 func TestFUSEOperationContextCarriesMountLogger(t *testing.T) {

@@ -695,7 +695,7 @@ func NewVolume(volumeID string, backend ObjectStorageBackend, broadcaster *Event
 			consistencyMode:    pb.ConsistencyMode_STANDARD,
 			metadataDurability: pb.MetadataDurability_OPERATION,
 			walDurability:      pb.WalDurability_LOCAL,
-			blobDurability:     pb.BlobDurability_BLOB_DURABILITY_OBJECT_STORE,
+			blobDurability:     pb.BlobDurability_BLOB_DURABILITY_LOCAL,
 		},
 		limits: volumeLimits{
 			syncTimeout:        10 * time.Minute,
@@ -6311,6 +6311,9 @@ func (v *Volume) Open(ctx context.Context, inodeID uint64, flags uint32) (uint64
 	}
 	attr := v.toEntryAttr(node.Row, "", node.RedirectURL)
 	pos := v.lastCommitSeq.Load()
+	if v.unstable.hasInodeLocked(inodeID) {
+		pos = 0
+	}
 	v.mu.RUnlock()
 
 	fh := v.AllocFh(inodeID)
