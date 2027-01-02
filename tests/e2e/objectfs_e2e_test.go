@@ -3137,6 +3137,173 @@ spec:
 	}
 }
 
+func TestObjectFSScaleAndCacheEvictionE2E(t *testing.T) {
+	requireE2EGroup(t, "multinode")
+
+	harness, node1, node2 := setupObjectFSMultiNodeCluster(t)
+	const (
+		namespace     = "default"
+		claimName     = "scale-eviction-pvc"
+		writerPod     = "scale-writer-node1"
+		largeReadPod  = "scale-verifier-large"
+		dirReadPod    = "scale-verifier-dir"
+		clientImage   = "images.local/objectfs-node-daemon:e2e"
+		expectedFiles = 5000
+		halfFiles     = 2500
+	)
+
+	claimManifest := fmt.Sprintf("apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata: {name: %s, namespace: %s}\nspec:\n  accessModes: [ReadWriteMany]\n  storageClassName: objectfs-standard\n  resources: {requests: {storage: 2Gi}}\n", claimName, namespace)
+	harness.KubectlApplyContent(claimName, claimManifest)
+	t.Cleanup(func() { harness.DeletePVC(claimName, namespace) })
+
+	createPod := func(name, node string) {
+		t.Helper()
+		manifest := fmt.Sprintf(`apiVersion: v1
+kind: Pod
+metadata: {name: %s, namespace: %s}
+spec:
+  terminationGracePeriodSeconds: 1
+  nodeSelector: {kubernetes.io/hostname: %s}
+  containers:
+    - {name: app, image: %s, imagePullPolicy: Never, command: ["/bin/sh", "-c", "sleep 3600"], volumeMounts: [{name: data, mountPath: /data}]}
+  volumes:
+    - {name: data, persistentVolumeClaim: {claimName: %s}}
+`, name, namespace, node, clientImage, claimName)
+		harness.KubectlApplyContent(name, manifest)
+		t.Cleanup(func() { deletePodBounded(t, harness, name, namespace, 2*time.Minute) })
+		if err := harness.WaitForPodReady(name, namespace, 2*time.Minute); err != nil {
+			t.Fatalf("pod %s on %s failed to become ready: %v", name, node, err)
+		}
+	}
+
+	mustRun := func(pod string, timeout time.Duration, script string) string {
+		t.Helper()
+		output, err := runInPodWithTimeout(t, harness, pod, namespace, timeout, "/bin/sh", "-c", script)
+		if err != nil {
+			t.Fatalf("command failed in %s: %v (output: %q)", pod, err, output)
+		}
+		return strings.TrimSpace(output)
+	}
+
+	forceKillController := func(step string) {
+		t.Helper()
+		oldUID := getPodUID("objectfs-controller-0", namespace)
+		t.Logf("%s: force-killing objectfs-controller-0 (UID=%s)", step, oldUID)
+		harness.RunCommand("kubectl", "delete", "pod", "objectfs-controller-0", "-n", namespace, "--force", "--grace-period=0")
+		if err := waitForNewPodReady(t, harness, "objectfs-controller-0", namespace, oldUID, 2*time.Minute); err != nil {
+			t.Fatalf("objectfs-controller-0 failed to recover after %s: %v", step, err)
+		}
+		if err := harness.WaitForStatefulSet("objectfs-controller", namespace, 2*time.Minute); err != nil {
+			t.Fatalf("objectfs-controller StatefulSet failed to recover after %s: %v", step, err)
+		}
+	}
+
+	daemonRestarts := func() string {
+		t.Helper()
+		output, err := runCommandStdout(t.Context(), "kubectl", "get", "pods", "-n", namespace, "-l", "app=objectfs-node-daemon", "-o", "jsonpath={range .items[*]}{.metadata.name}={.status.containerStatuses[*].restartCount} {end}")
+		if err != nil {
+			t.Fatalf("query node-daemon restart counts: %v", err)
+		}
+		return strings.TrimSpace(output)
+	}
+	restartsBefore := daemonRestarts()
+	testStart := time.Now()
+	createPod(writerPod, node1)
+
+	// 1. Large file (>128 MiB RAM cache): deterministic 196 MiB write, random 64 KiB overwrites,
+	// punch_hole, truncate, fsync, controller force-kill, and cold-read SHA-256 verification on node2.
+	t.Log("1. Writing 196 MiB deterministic file with overwrites, punch_hole, truncate, and fsync")
+	expectedLarge := mustRun(writerPod, 3*time.Minute, `set -eu
+perl -e '
+use strict; use warnings;
+my ($bs, $chunks) = (65536, 3136);
+for my $p ("/data/large.bin", "/tmp/golden.bin") {
+  open my $fh, ">:raw", $p or die "$p: $!";
+  for (my $i = 0; $i < $chunks; $i++) {
+    my $hdr = pack("V4", $i, ($i * 2654435761) & 0xffffffff, $i ^ 0xa5a5a5a5, 0x1839);
+    syswrite($fh, $hdr . (chr(($i * 31 + 17) & 0xff) x ($bs - 16))) == $bs or die "write $p $i: $!";
+  }
+  for (my $k = 0; $k < 32; $k++) {
+    my $idx = ($k * 101) % $chunks;
+    sysseek($fh, $idx * $bs, 0) or die "seek $p $idx: $!";
+    my $hdr = pack("V4", $idx ^ 0x55aa55aa, ($k * 2246822519) & 0xffffffff, $k, 0x9999);
+    syswrite($fh, $hdr . (chr(($k * 53 + 7) & 0xff) x ($bs - 16))) == $bs or die "overwrite $p $idx: $!";
+  }
+  close $fh or die "close $p: $!";
+}
+'
+for p in /data/large.bin /tmp/golden.bin; do
+  fallocate -p -o 1048576 -l 131072 "$p"
+  fallocate -p -o 140000000 -l 200000 "$p"
+  truncate -s 201338937 "$p"
+done
+sync /data/large.bin
+want="$(stat -c %s /tmp/golden.bin) $(sha256sum /tmp/golden.bin | awk '{print $1}')"
+got="$(stat -c %s /data/large.bin) $(sha256sum /data/large.bin | awk '{print $1}')"
+rm -f /tmp/golden.bin
+test "$got" = "$want" || { echo "writer mismatch: got=$got want=$want" >&2; exit 1; }
+echo "$want"`)
+	t.Logf("Phase 1 write/hash complete in %v: %s", time.Since(testStart).Round(time.Millisecond), expectedLarge)
+
+	forceKillController("Phase 1 (large file)")
+	createPod(largeReadPod, node2)
+	if actualLarge := mustRun(largeReadPod, 3*time.Minute, `set -eu; echo "$(stat -c %s /data/large.bin) $(sha256sum /data/large.bin | awk '{print $1}')"`); actualLarge != expectedLarge {
+		t.Fatalf("cold-read large file mismatch on %s: got %q, want %q", node2, actualLarge, expectedLarge)
+	}
+	deletePodBounded(t, harness, largeReadPod, namespace, 2*time.Minute)
+	t.Logf("Phase 1 complete in %v", time.Since(testStart).Round(time.Millisecond))
+
+	// 2. High-file-count single directory: create 5,000 files, verify readdir count,
+	// delete half, force-kill controller, and verify remaining 2,500 files on a fresh mount.
+	phase2Start := time.Now()
+	t.Logf("2. Creating %d small files in /data/many and verifying readdir", expectedFiles)
+	parallelDirOp := func(step int, body string) string {
+		return fmt.Sprintf(`set -eu; mkdir -p /data/many; perl -e '
+use strict; use warnings;
+my ($workers, $total) = (16, %d);
+my @pids;
+for (my $w = 0; $w < $workers; $w++) {
+  my $pid = fork(); die "fork: $!" unless defined $pid;
+  if ($pid == 0) { for (my $i = $w * %d; $i < $total; $i += $workers * %d) { my $p = sprintf("/data/many/f%%04d", $i); %s } exit 0; }
+  push @pids, $pid;
+}
+for my $pid (@pids) { waitpid($pid, 0); die "worker failed: $?" if $? != 0; }
+'; sync /data/many`, expectedFiles, step, step, body)
+	}
+	gotCounts := mustRun(writerPod, 3*time.Minute,
+		parallelDirOp(1, `open my $fh, ">", $p or die "$p: $!"; print $fh "val-$i\n" or die "write $p: $!"; close $fh or die "close $p: $!";`)+
+			`; echo "$(ls -1 /data/many | wc -l) $(find /data/many -mindepth 1 -maxdepth 1 -type f | wc -l)"`)
+	if want := fmt.Sprintf("%d %d", expectedFiles, expectedFiles); gotCounts != want {
+		t.Fatalf("initial /data/many readdir counts mismatch: got %q, want %q", gotCounts, want)
+	}
+
+	t.Logf("Deleting %d even-numbered files from /data/many", halfFiles)
+	mustRun(writerPod, 3*time.Minute, parallelDirOp(2, `unlink $p or die "unlink $p: $!";`))
+
+	forceKillController("Phase 2 (5000-file directory)")
+	createPod(dirReadPod, node2)
+	gotAfter := mustRun(dirReadPod, 2*time.Minute, `set -eu
+ls_n=$(ls -1 /data/many | wc -l)
+find_n=$(find /data/many -mindepth 1 -maxdepth 1 -type f | wc -l)
+perl -e '
+use strict; use warnings;
+for my $i (0, 1250, 2500, 4998) { my $p = sprintf("/data/many/f%04d", $i); die "deleted file exists: $p" if -e $p; }
+for my $i (map({ $_ * 100 + 1 } 0..49), 4999) {
+  my $p = sprintf("/data/many/f%04d", $i);
+  open my $fh, "<", $p or die "open $p: $!"; chomp(my $got = <$fh>); close $fh;
+  die "$p: got $got want val-$i" if $got ne "val-$i";
+}
+'
+echo "$ls_n $find_n"`)
+	if want := fmt.Sprintf("%d %d", halfFiles, halfFiles); gotAfter != want {
+		t.Fatalf("fresh-mount /data/many readdir counts after controller kill mismatch: got %q, want %q", gotAfter, want)
+	}
+	if restartsAfter := daemonRestarts(); restartsAfter != restartsBefore {
+		t.Fatalf("unexpected objectfs-node-daemon restart during scale test: before=%q after=%q", restartsBefore, restartsAfter)
+	}
+	t.Logf("Phase 2 complete in %v (total workload %v)", time.Since(phase2Start).Round(time.Millisecond), time.Since(testStart).Round(time.Millisecond))
+}
+
 func TestObjectFSControllerCrashMidWriteE2E(t *testing.T) {
 	requireE2EGroup(t, "chaos")
 
