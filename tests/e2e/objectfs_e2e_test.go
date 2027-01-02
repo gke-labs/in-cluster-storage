@@ -2590,21 +2590,40 @@ spec:
 	}
 
 	// 5. Testing dentry revalidation across watcher reconnection gap:
-	// A creates d/x, B lists d (dentry cached with long timeout),
-	// kill B's watch stream (restart controller), A deletes d/x during gap,
-	// wait for B's daemon to re-establish subscription, then ls d on B must not show x.
-	t.Logf("5. Testing dentry revalidation across watcher reconnection gap")
+	// A creates d/x and a second dir, B lists d and holds cwd in d (dentries cached with long timeout),
+	// kill B's watch stream (restart controller), A deletes d/x and the second dir during gap,
+	// wait for B's daemon to re-establish subscription, then ls d on B must not show x,
+	// the removed dir must be gone, and getcwd(2) in d must still succeed.
+	t.Logf("5. Testing dentry revalidation and getcwd survival across watcher reconnection gap")
 
-	// Pod 1 (Client A) creates d/x and syncs
-	_, err = h.RunInPod(pod1Name, "default", "/bin/sh", "-c", "mkdir -p /data/gap_dir && echo 'gap-content' > /data/gap_dir/gap_file.txt && sync /data/gap_dir/gap_file.txt")
+	// Pod 1 (Client A) creates d/x and a removable dir and syncs
+	_, err = h.RunInPod(pod1Name, "default", "/bin/sh", "-c", "mkdir -p /data/gap_dir /data/gap_removed_dir && echo 'gap-content' > /data/gap_dir/gap_file.txt && sync /data/gap_dir/gap_file.txt")
 	if err != nil {
 		t.Fatalf("Failed to create gap_dir/gap_file.txt from Pod 1: %v", err)
 	}
 
-	// Pod 2 (Client B) lists d (dentry cached with 60s timeout)
+	// Pod 2 (Client B) lists d and stats gap_removed_dir (dentries cached with 60s timeout)
 	lsOut1, err := h.RunInPod(pod2Name, "default", "ls", "/data/gap_dir")
 	if err != nil || !strings.Contains(lsOut1, "gap_file.txt") {
 		t.Fatalf("Pod 2 failed to list gap_dir: %v, out: %q", err, lsOut1)
+	}
+	if _, err := h.RunInPod(pod2Name, "default", "stat", "/data/gap_removed_dir"); err != nil {
+		t.Fatalf("Pod 2 failed to stat gap_removed_dir: %v", err)
+	}
+
+	// Hold a background process on Pod 2 with cwd inside /data/gap_dir across controller restart.
+	_, err = h.RunInPod(pod2Name, "default", "/bin/sh", "-c", `(cd /data/gap_dir || exit 1; echo ready > /tmp/cwd_ready; i=0; while [ ! -f /tmp/cwd_trigger ] && [ $i -lt 900 ]; do sleep 0.2; i=$((i+1)); done; env -i /bin/pwd > /tmp/cwd_after 2>&1; echo $? > /tmp/cwd_status) </dev/null >/dev/null 2>&1 &`)
+	if err != nil {
+		t.Fatalf("Failed to start cwd holder process on Pod 2: %v", err)
+	}
+	for i := 0; i < 50; i++ {
+		if out, err := h.RunInPod(pod2Name, "default", "cat", "/tmp/cwd_ready"); err == nil && strings.Contains(out, "ready") {
+			break
+		}
+		if i == 49 {
+			t.Fatalf("Background cwd process on Pod 2 did not become ready")
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 
 	// Record initial subscription count on Node 2's daemon
@@ -2630,10 +2649,10 @@ spec:
 		t.Fatalf("Controller failed to restart: %v", err)
 	}
 
-	// Pod 1 deletes d/x and syncs
-	_, err = h.RunInPod(pod1Name, "default", "/bin/sh", "-c", "rm -f /data/gap_dir/gap_file.txt && sync")
+	// Pod 1 deletes d/x and gap_removed_dir and syncs
+	_, err = h.RunInPod(pod1Name, "default", "/bin/sh", "-c", "rm -f /data/gap_dir/gap_file.txt && rmdir /data/gap_removed_dir && sync")
 	if err != nil {
-		t.Fatalf("Failed to delete gap_file.txt from Pod 1: %v", err)
+		t.Fatalf("Failed to delete gap_file.txt and gap_removed_dir from Pod 1: %v", err)
 	}
 
 	// Wait for Node 2's daemon log to show subscription re-established
@@ -2660,6 +2679,26 @@ spec:
 	}
 	if strings.Contains(lsOut2, "gap_file.txt") {
 		t.Fatalf("Dentry revalidation after reconnect failed: gap_file.txt still visible in ls output: %q", lsOut2)
+	}
+	if statOut, statErr := h.RunInPod(pod2Name, "default", "stat", "/data/gap_removed_dir"); statErr == nil {
+		t.Fatalf("Expected removed directory /data/gap_removed_dir to be invalidated after reconnect, got: %q", statOut)
+	}
+
+	// Trigger getcwd(2) inside /data/gap_dir on Pod 2: must still succeed after reconnect sweep.
+	if _, err := h.RunInPod(pod2Name, "default", "touch", "/tmp/cwd_trigger"); err != nil {
+		t.Fatalf("Failed to trigger cwd check on Pod 2: %v", err)
+	}
+	var cwdStatus string
+	for i := 0; i < 50; i++ {
+		if cwdStatus, err = h.RunInPod(pod2Name, "default", "cat", "/tmp/cwd_status"); err == nil && strings.TrimSpace(cwdStatus) != "" {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	cwdAfter, afterErr := h.RunInPod(pod2Name, "default", "cat", "/tmp/cwd_after")
+	if err != nil || afterErr != nil || strings.TrimSpace(cwdStatus) != "0" || strings.TrimSpace(cwdAfter) != "/data/gap_dir" {
+		t.Fatalf("getcwd(2) inside /data/gap_dir failed after reconnect: status=%q (err=%v) pwd=%q (err=%v)",
+			strings.TrimSpace(cwdStatus), err, strings.TrimSpace(cwdAfter), afterErr)
 	}
 
 	h.DeletePod(pod1Name, "default")

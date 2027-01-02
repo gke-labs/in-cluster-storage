@@ -7035,6 +7035,79 @@ func TestTwoClientsDentryAndInodeReconnectSweep(t *testing.T) {
 	}
 }
 
+func TestSweepRevalidateInodes_PreservesLiveDirectories(t *testing.T) {
+	client, cleanup := createTestClient(t)
+	defer cleanup()
+
+	rawFSA := NewObjectFS(client, "test-sweep-live-dirs-vol", NewNodeCache(1024*1024))
+	rawFSB := NewObjectFS(client, "test-sweep-live-dirs-vol", NewNodeCache(1024*1024))
+	mustOK := func(op string, status fuse.Status) {
+		t.Helper()
+		if status != fuse.OK {
+			t.Fatalf("%s = %v", op, status)
+		}
+	}
+	mkdir := func(parent uint64, name string) uint64 {
+		var out fuse.EntryOut
+		mustOK("Mkdir "+name, rawFSA.Mkdir(nil, &fuse.MkdirIn{InHeader: fuse.InHeader{NodeId: parent}, Mode: 0755}, name, &out))
+		return out.NodeId
+	}
+	lookupB := func(parent uint64, name string) {
+		var out fuse.EntryOut
+		mustOK("Lookup "+name, rawFSB.Lookup(nil, &fuse.InHeader{NodeId: parent}, name, &out))
+	}
+
+	liveDirID := mkdir(fuse.FUSE_ROOT_ID, "live_dir")
+	subDirID := mkdir(liveDirID, "sub")
+	var createOut fuse.CreateOut
+	mustOK("Create file.txt", rawFSA.Create(nil, &fuse.CreateIn{InHeader: fuse.InHeader{NodeId: subDirID}, Mode: 0644}, "file.txt", &createOut))
+	for _, name := range []string{"removed_dir", "replaced_dir", "renamed_dir", "file_replaced_dir"} {
+		mkdir(fuse.FUSE_ROOT_ID, name)
+		lookupB(fuse.FUSE_ROOT_ID, name)
+	}
+	lookupB(fuse.FUSE_ROOT_ID, "live_dir")
+	lookupB(liveDirID, "sub")
+	lookupB(subDirID, "file.txt")
+
+	for _, name := range []string{"removed_dir", "replaced_dir", "file_replaced_dir"} {
+		mustOK("Rmdir "+name, rawFSA.Rmdir(nil, &fuse.InHeader{NodeId: fuse.FUSE_ROOT_ID}, name))
+	}
+	mkdir(fuse.FUSE_ROOT_ID, "replaced_dir")
+	mustOK("Create file_replaced_dir", rawFSA.Create(nil, &fuse.CreateIn{InHeader: fuse.InHeader{NodeId: fuse.FUSE_ROOT_ID}, Mode: 0644}, "file_replaced_dir", &createOut))
+	mustOK("Rename renamed_dir", rawFSA.Rename(nil, &fuse.RenameIn{InHeader: fuse.InHeader{NodeId: fuse.FUSE_ROOT_ID}, Newdir: fuse.FUSE_ROOT_ID}, "renamed_dir", "moved_dir"))
+	mustOK("Unlink file.txt", rawFSA.Unlink(nil, &fuse.InHeader{NodeId: subDirID}, "file.txt"))
+
+	gotEntries := make(map[dentryKey]bool)
+	gotInodes := make(map[uint64]bool)
+	rawFSB.notifyHook = func(event notifyEvent) {
+		if event.Op == "entry" {
+			gotEntries[dentryKey{parent: event.Parent, name: event.Name}] = true
+		} else if event.Op == "inode" && event.Off == -1 && event.Length == 0 {
+			gotInodes[event.Inode] = true
+		}
+	}
+	rawFSB.SweepRevalidateInodes(t.Context())
+
+	for _, preserved := range []dentryKey{{fuse.FUSE_ROOT_ID, "live_dir"}, {liveDirID, "sub"}} {
+		if gotEntries[preserved] {
+			t.Errorf("live directory dentry %+v was unexpectedly invalidated", preserved)
+		}
+	}
+	for _, invalidated := range []dentryKey{
+		{subDirID, "file.txt"}, {fuse.FUSE_ROOT_ID, "removed_dir"},
+		{fuse.FUSE_ROOT_ID, "replaced_dir"}, {fuse.FUSE_ROOT_ID, "renamed_dir"}, {fuse.FUSE_ROOT_ID, "file_replaced_dir"},
+	} {
+		if !gotEntries[invalidated] {
+			t.Errorf("expected dentry %+v to be invalidated, got %+v", invalidated, gotEntries)
+		}
+	}
+	for _, inode := range []uint64{liveDirID, subDirID} {
+		if !gotInodes[inode] {
+			t.Errorf("expected live directory inode %d to receive InodeNotify(-1, 0)", inode)
+		}
+	}
+}
+
 func TestStartWatcherHealthAndSweep(t *testing.T) {
 	client, cleanup := createTestClient(t)
 	defer cleanup()

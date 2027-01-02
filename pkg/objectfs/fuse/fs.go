@@ -81,6 +81,8 @@ type dentryKey struct {
 type TrackedDentry struct {
 	Parent uint64
 	Name   string
+	Inode  uint64
+	IsDir  bool
 }
 
 type fileManifest struct {
@@ -140,6 +142,7 @@ type ObjectFS struct {
 	lookups       map[uint64]uint64
 	dentries      map[uint64]map[string]uint64
 	childDentries map[uint64]map[dentryKey]struct{}
+	dirInodes     map[uint64]struct{}
 
 	inodeSyncMu    sync.Mutex
 	inodeSyncLocks map[uint64]*inodeSyncLock
@@ -227,6 +230,7 @@ func NewObjectFSWithTimeouts(client pb.ObjectFSControllerClient, volumeID string
 		lookups:                make(map[uint64]uint64),
 		dentries:               make(map[uint64]map[string]uint64),
 		childDentries:          make(map[uint64]map[dentryKey]struct{}),
+		dirInodes:              make(map[uint64]struct{}),
 		inodeAttrs:             make(map[uint64]*pb.Inode),
 		unlinkedInodes:         make(map[uint64]struct{}),
 		localHandles:           make(map[uint64]uint64),
@@ -627,8 +631,9 @@ func (fs *ObjectFS) TrackedDentries() []TrackedDentry {
 	defer fs.lookupMu.Unlock()
 	var res []TrackedDentry
 	for parent, names := range fs.dentries {
-		for name := range names {
-			res = append(res, TrackedDentry{Parent: parent, Name: name})
+		for name, childInode := range names {
+			_, isDir := fs.dirInodes[childInode]
+			res = append(res, TrackedDentry{Parent: parent, Name: name, Inode: childInode, IsDir: isDir})
 		}
 	}
 	sort.Slice(res, func(i, j int) bool {
@@ -653,6 +658,7 @@ func (fs *ObjectFS) Forget(nodeid, nlookup uint64) {
 	cur := fs.lookups[nodeid]
 	if cur <= nlookup {
 		delete(fs.lookups, nodeid)
+		delete(fs.dirInodes, nodeid)
 		if fs.childDentries != nil {
 			if dentryKeys, ok := fs.childDentries[nodeid]; ok {
 				for key := range dentryKeys {
@@ -702,20 +708,62 @@ func (fs *ObjectFS) HeldInodes() []uint64 {
 	return inodes
 }
 
-// SweepRevalidateInodes sends EntryNotify(parent, name) for every tracked dentry
-// and InodeNotify(ino, -1, 0) for every held inode, invalidating kernel caches
-// after a watcher reconnection.
+func (fs *ObjectFS) dirDentryStillLive(ctx context.Context, entry TrackedDentry) bool {
+	if fs.client == nil {
+		return true
+	}
+	lookupCtx, cancel := fs.makeContext(ctx)
+	defer cancel()
+
+	request := &pb.LookupRequest{
+		VolumeId:    fs.volumeID,
+		ParentInode: entry.Parent,
+		Name:        entry.Name,
+	}
+	response, err := grpcutil.Retry(lookupCtx, func(ctx context.Context) (*pb.LookupResponse, error) {
+		return fs.client.Lookup(ctx, request)
+	})
+	if err != nil {
+		scoped.Log(lookupCtx).V(2).Info("preserving directory dentry after lookup error during reconnect sweep",
+			"parent", entry.Parent, "name", entry.Name, "inode", entry.Inode, "err", err)
+		return true
+	}
+	if errno := response.GetError(); errno != 0 {
+		return errno != int32(syscall.ENOENT) && errno != int32(syscall.ENOTDIR) && errno != int32(syscall.ESTALE)
+	}
+	inodeRow := response.GetAttr().GetInode()
+	if inodeRow == nil {
+		return false
+	}
+	isDir := inodeRow.GetIsDir() || (inodeRow.GetMode()&syscall.S_IFMT) == syscall.S_IFDIR
+	return isDir && inodeRow.GetIno() == entry.Inode
+}
+
+// SweepRevalidateInodes invalidates kernel caches after a watcher reconnection.
+// File dentries receive EntryNotify; directory dentries are checked against the
+// controller first and only invalidated if missing or replaced so live working
+// directories are not unhashed (which breaks getcwd(2)). Every held inode still
+// receives InodeNotify(ino, -1, 0) to revalidate attributes.
 func (fs *ObjectFS) SweepRevalidateInodes(ctx context.Context) {
 	dentries := fs.TrackedDentries()
 	inodes := fs.HeldInodes()
 
 	scoped.Log(ctx).V(2).Info("sweeping dentries and inodes on reconnect", "dentries", len(dentries), "inodes", len(inodes))
 
-	for _, d := range dentries {
-		fs.notifyEntry(ctx, d.Parent, d.Name)
+	for _, entry := range dentries {
+		if ctx != nil && ctx.Err() != nil {
+			return
+		}
+		if entry.IsDir && fs.dirDentryStillLive(ctx, entry) {
+			continue
+		}
+		fs.notifyEntry(ctx, entry.Parent, entry.Name)
 	}
-	for _, ino := range inodes {
-		fs.notifyInode(ctx, ino, -1, 0)
+	for _, inode := range inodes {
+		if ctx != nil && ctx.Err() != nil {
+			return
+		}
+		fs.notifyInode(ctx, inode, -1, 0)
 	}
 }
 
@@ -1047,11 +1095,20 @@ func (fs *ObjectFS) fillEntryOut(attr *pb.EntryAttr, out *fuse.EntryOut, parent 
 	out.SetEntryTimeout(fs.currentEntryTimeout())
 	out.SetAttrTimeout(fs.currentAttrTimeout())
 	if out.NodeId != 0 {
+		isDir := (out.Attr.Mode & syscall.S_IFMT) == syscall.S_IFDIR
 		fs.lookupMu.Lock()
 		if fs.lookups == nil {
 			fs.lookups = make(map[uint64]uint64)
 		}
 		fs.lookups[out.NodeId]++
+		if isDir {
+			if fs.dirInodes == nil {
+				fs.dirInodes = make(map[uint64]struct{})
+			}
+			fs.dirInodes[out.NodeId] = struct{}{}
+		} else if fs.dirInodes != nil {
+			delete(fs.dirInodes, out.NodeId)
+		}
 		if parent != 0 && name != "" {
 			fs.trackDentryLocked(parent, name, out.NodeId)
 		}
@@ -1673,6 +1730,7 @@ func (fs *ObjectFS) Rmdir(ctx context.Context, header *fuse.InHeader, name strin
 	if fs.cache != nil && resp.GetStreamPosition() > 0 {
 		fs.cache.RecordPosition(header.NodeId, resp.GetStreamPosition())
 	}
+	fs.untrackDentry(header.NodeId, name)
 	return fuse.OK
 }
 
