@@ -518,7 +518,10 @@ func (s *ClientSegmentStore) Close() error {
 	defer s.mu.Unlock()
 
 	if s.activeFile != nil {
-		syncErr := s.activeFile.Sync()
+		var syncErr error
+		if !s.noFsync {
+			syncErr = s.activeFile.Sync()
+		}
 		closeErr := s.activeFile.Close()
 		s.activeFile = nil
 		return errors.Join(syncErr, closeErr)

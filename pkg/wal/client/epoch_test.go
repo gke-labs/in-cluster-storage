@@ -34,6 +34,7 @@ import (
 	"github.com/gke-labs/in-cluster-storage/pkg/wal/streamserver/streamservertest"
 	"github.com/google/uuid"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
@@ -56,6 +57,13 @@ func newCuttableDialer(listener *bufconn.Listener) *cuttableDialer {
 
 func (d *cuttableDialer) dialOptions() []grpc.DialOption {
 	return []grpc.DialOption{
+		grpc.WithConnectParams(grpc.ConnectParams{
+			Backoff: backoff.Config{
+				BaseDelay:  20 * time.Millisecond,
+				Multiplier: 1.5,
+				MaxDelay:   100 * time.Millisecond,
+			},
+		}),
 		grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) {
 			d.mu.Lock()
 			defer d.mu.Unlock()
@@ -162,6 +170,7 @@ type realBufferHarness struct {
 	sessionEnded     chan struct{}
 	droppedHelloAck  chan struct{}
 	dropNextHelloAck atomic.Bool
+	onDropHelloAck   atomic.Pointer[func()]
 	droppedCount     atomic.Int32
 }
 
@@ -187,6 +196,9 @@ func startRealBufferHarness(t *testing.T, ctx context.Context, extraOptions ...s
 				dropFunc: func(resp *pb.AppendResponse) error {
 					if resp.GetHelloAck() != nil && harness.dropNextHelloAck.CompareAndSwap(true, false) {
 						harness.droppedCount.Add(1)
+						if onDrop := harness.onDropHelloAck.Swap(nil); onDrop != nil {
+							(*onDrop)()
+						}
 						select {
 						case harness.droppedHelloAck <- struct{}{}:
 						default:
@@ -282,8 +294,8 @@ func assertHandleTerminallyNotLeader(t *testing.T, ctx context.Context, stream S
 	if err := stream.Close(); err != nil {
 		t.Fatalf("Close on superseded handle failed: %v", err)
 	}
-	if elapsed := time.Since(closeStart); elapsed >= 500*time.Millisecond {
-		t.Fatalf("Close on superseded handle waited too long (%v)", elapsed)
+	if elapsed := time.Since(closeStart); elapsed >= impl.releaseTimeout {
+		t.Fatalf("Close on superseded handle waited for releaseTimeout (%v >= %v)", elapsed, impl.releaseTimeout)
 	}
 	if afterClose := stream.LostLeadership(); afterClose != notLeaderError {
 		t.Fatalf("LostLeadership() after Close = %v, want %v", afterClose, notLeaderError)
@@ -958,6 +970,7 @@ func TestEpoch_DroppedHelloAckBehavesCleanly(t *testing.T) {
 			t.Fatalf("Append 2 failed: %v", err)
 		}
 		dialerA.Restore()
+		streamA.(*streamImpl).grpcConn.ResetConnectBackoff()
 
 		if err := streamA.Wait(ctx, seq2, Witness, false); err != nil {
 			t.Fatalf("Wait 2 after dropped reconnect HelloAck failed: %v", err)
@@ -978,17 +991,19 @@ func TestEpoch_DroppedHelloAckBehavesCleanly(t *testing.T) {
 		streamA := openTestStream(t, streamID, dialerA.dialOptions(), WithClientID("client-A"))
 		appendAndWaitWitness(t, streamA, "from-A-1")
 
+		cutOnDrop := dialerA.Cut
+		harness.onDropHelloAck.Store(&cutOnDrop)
 		harness.dropNextHelloAck.Store(true)
 		dialerA.Cut()
 		harness.waitSessionEnded(t, ctx)
 
 		dialerA.Restore()
+		streamA.(*streamImpl).grpcConn.ResetConnectBackoff()
 		select {
 		case <-harness.droppedHelloAck:
 		case <-ctx.Done():
 			t.Fatalf("timed out waiting for reconnect HelloAck to be dropped: %v", ctx.Err())
 		}
-		dialerA.Cut()
 		harness.waitSessionEnded(t, ctx)
 
 		harness.clock.Advance(15 * time.Second)
@@ -1005,12 +1020,13 @@ func TestEpoch_DroppedHelloAckBehavesCleanly(t *testing.T) {
 		}()
 
 		dialerA.Restore()
+		streamA.(*streamImpl).grpcConn.ResetConnectBackoff()
 
 		select {
 		case waitErr := <-waitErrCh:
 			assertNotLeaderError(t, waitErr, streamID)
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for A's Wait to fail with ErrNotLeader")
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for A's Wait to fail with ErrNotLeader: %v", ctx.Err())
 		}
 		assertHandleTerminallyNotLeader(t, ctx, streamA, streamID, unackedSeqA)
 
