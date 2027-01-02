@@ -8506,4 +8506,10 @@ func TestObjectFS_WritebackCacheAllowsExtendingWriteCache(t *testing.T) {
 	if err != nil || string(readResp.GetData()) != string(payload) {
 		t.Fatalf("ReadFile = (%q, %v), want %q", readResp.GetData(), err, payload)
 	}
+	var notifyEvents []notifyEvent
+	rawFS.notifyHook = func(event notifyEvent) { notifyEvents = append(notifyEvents, event) }
+	rawFS.SweepRevalidateInodes(ctx)
+	if len(notifyEvents) != 0 {
+		t.Fatalf("SweepRevalidateInodes under CAP_WRITEBACK_CACHE emitted %+v, want none", notifyEvents)
+	}
 }

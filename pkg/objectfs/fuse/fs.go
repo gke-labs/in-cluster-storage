@@ -706,6 +706,12 @@ func (fs *ObjectFS) HeldInodes() []uint64 {
 // and InodeNotify(ino, -1, 0) for every held inode, invalidating kernel caches
 // after a watcher reconnection.
 func (fs *ObjectFS) SweepRevalidateInodes(ctx context.Context) {
+	if fs.writebackCacheEnabled() {
+		// Single-writer CAP_WRITEBACK_CACHE mounts have no remote writers whose
+		// namespace changes could be missed during a watcher gap, and InvalEntry
+		// unhashes directory dentries, breaking getcwd(2) on live working dirs.
+		return
+	}
 	dentries := fs.TrackedDentries()
 	inodes := fs.HeldInodes()
 

@@ -13,3 +13,4 @@
 # limitations under the License.
 
 FROM mirror.gcr.io/library/alpine:3.21
+RUN apk add --no-cache git sqlite

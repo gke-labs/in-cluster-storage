@@ -4425,6 +4425,187 @@ spec:
 	t.Logf("Verified ReadWriteOncePod fsx file matches byte-for-byte after remount on %s", node2)
 }
 
+func TestObjectFSReadWriteOncePodSQLiteGitChaosE2E(t *testing.T) {
+	requireE2EGroup(t, "chaos")
+
+	harness, node1, node2 := setupObjectFSMultiNodeCluster(t)
+	ctx := t.Context()
+
+	const pvcName, writerPod, verifierPod = "rwop-sqlite-git-chaos-pvc", "rwop-sqlite-git-writer", "rwop-sqlite-git-verifier"
+	t.Cleanup(func() {
+		deletePodBounded(t, harness, writerPod, "default", 2*time.Minute)
+		deletePodBounded(t, harness, verifierPod, "default", 2*time.Minute)
+		if output, err := exec.Command("kubectl", "delete", "pvc", pvcName, "-n", "default", "--ignore-not-found").CombinedOutput(); err != nil {
+			t.Logf("Warning: failed to delete pvc %s: %v (%s)", pvcName, err, strings.TrimSpace(string(output)))
+		}
+	})
+
+	harness.KubectlApplyContent(pvcName, fmt.Sprintf("apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata:\n  name: %s\n  namespace: default\nspec:\n  accessModes: [ReadWriteOncePod]\n  storageClassName: objectfs-standard\n  resources:\n    requests:\n      storage: 10Gi\n", pvcName))
+	harness.KubectlApplyContent(writerPod, torturePVCPodYAML(writerPod, node1, pvcName, 3600))
+	if err := harness.WaitForPodReady(writerPod, "default", 2*time.Minute); err != nil {
+		t.Fatalf("Writer pod %s failed to start on %s: %v", writerPod, node1, err)
+	}
+
+	runChecked := func(podName string, timeout time.Duration, command ...string) string {
+		t.Helper()
+		output, err := runInPodWithTimeout(t, harness, podName, "default", timeout, command...)
+		if err != nil {
+			t.Fatalf("Command %v in %s failed: %v (%s)", command, podName, err, strings.TrimSpace(output))
+		}
+		return strings.TrimSpace(output)
+	}
+	runGit := func(podName string, timeout time.Duration, arguments ...string) string {
+		t.Helper()
+		return runChecked(podName, timeout, append([]string{"git", "-c", "safe.directory=/data/repo", "-C", "/data/repo"}, arguments...)...)
+	}
+	forceKillController := func(step string) {
+		t.Helper()
+		oldUID := getPodUID("objectfs-controller-0", "default")
+		t.Logf("%s: force-killing objectfs-controller-0 (UID=%s)", step, oldUID)
+		harness.RunCommand("kubectl", "delete", "pod", "objectfs-controller-0", "-n", "default", "--force", "--grace-period=0")
+		if err := waitForNewPodReady(t, harness, "objectfs-controller-0", "default", oldUID, 2*time.Minute); err != nil {
+			t.Fatalf("objectfs-controller-0 failed to recover: %v", err)
+		}
+		if err := harness.WaitForStatefulSet("objectfs-controller", "default", 2*time.Minute); err != nil {
+			t.Fatalf("objectfs-controller StatefulSet failed to recover: %v", err)
+		}
+		if _, err := waitForFsyncRecovery(ctx, t, harness, writerPod, 2*time.Minute); err != nil {
+			t.Fatalf("Fsync recovery failed after controller kill: %v", err)
+		}
+	}
+	readWorkerFile := func(name, suffix string) string {
+		return strings.TrimSpace(readOptionalPodFile(t, harness, writerPod, fmt.Sprintf("/tmp/%s.%s", name, suffix)))
+	}
+	startWorker := func(name, script string) {
+		t.Helper()
+		runChecked(writerPod, 30*time.Second, "/bin/sh", "-c", fmt.Sprintf(
+			"rm -f /tmp/%[1]s.*; cat << 'EOF' > /tmp/%[1]s.sh\n#!/bin/sh\nset -eu\ntrap 'echo $? > /tmp/%[1]s.status' EXIT\n%[2]s\nEOF\nchmod +x /tmp/%[1]s.sh && setsid /tmp/%[1]s.sh </dev/null >/tmp/%[1]s.log 2>&1 &",
+			name, script))
+	}
+	waitWorker := func(name string, target int, stop bool, timeout time.Duration) int {
+		t.Helper()
+		if stop {
+			runChecked(writerPod, 30*time.Second, "touch", fmt.Sprintf("/tmp/%s.stop", name))
+		}
+		for deadline := time.Now().Add(timeout); time.Now().Before(deadline); time.Sleep(500 * time.Millisecond) {
+			if status := readWorkerFile(name, "status"); status != "" {
+				if !stop || status != "0" {
+					t.Fatalf("%s worker failed (stop=%v, status=%s):\n%s", name, stop, status, readWorkerFile(name, "log"))
+				}
+				count, err := strconv.Atoi(readWorkerFile(name, "count"))
+				if err != nil || count < 1 {
+					t.Fatalf("Invalid %s final count (err=%v)", name, err)
+				}
+				return count
+			}
+			if !stop {
+				if count, err := strconv.Atoi(readWorkerFile(name, "count")); err == nil && count >= target {
+					return count
+				}
+			}
+		}
+		t.Fatalf("%s worker timed out (stop=%v, target=%d) after %v:\n%s", name, stop, target, timeout, readWorkerFile(name, "log"))
+		return 0
+	}
+
+	mountDeviceBefore := runChecked(writerPod, 30*time.Second, "stat", "-c", "%d", "/data")
+	holderPodBefore, holderRestartsBefore, err := daemonPodOnNode(node1, "objectfs-fuse-holder")
+	if err != nil {
+		t.Fatalf("Failed to inspect objectfs-fuse-holder on %s: %v", node1, err)
+	}
+
+	// Phase 1: SQLite WAL + VACUUM across controller force-kill and node-daemon kill -9.
+	startWorker("sqlite", `mkdir -p /data/sqlite-tmp && export SQLITE_TMPDIR=/data/sqlite-tmp
+database=/data/chaos.db
+sqlite3 -cmd ".timeout 60000" "$database" "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE items (id INTEGER PRIMARY KEY, batch INTEGER, value TEXT);"
+batch=0
+while [ ! -f /tmp/sqlite.stop ]; do
+  batch=$((batch + 1))
+  sqlite3 -cmd ".timeout 60000" "$database" "PRAGMA synchronous=FULL; BEGIN IMMEDIATE; WITH RECURSIVE counter(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM counter WHERE x<50) INSERT INTO items(batch, value) SELECT $batch, printf('b%d-r%d-%0512d', $batch, x, x) FROM counter; UPDATE items SET value = value || '-upd' WHERE batch = $batch AND (id % 2) = 0; DELETE FROM items WHERE batch = $batch AND id IN (SELECT id FROM items WHERE batch = $batch ORDER BY id LIMIT 10); COMMIT;"
+  if [ $((batch % 2)) -eq 0 ]; then sqlite3 -cmd ".timeout 60000" "$database" "VACUUM;"; fi
+  printf '%d\n' "$batch" > /tmp/sqlite.count.tmp && mv /tmp/sqlite.count.tmp /tmp/sqlite.count
+done
+sqlite3 -cmd ".timeout 60000" "$database" "VACUUM;"`)
+
+	beforeController := waitWorker("sqlite", 2, false, 1*time.Minute)
+	forceKillController("SQLite disruption 1/2")
+	afterController := waitWorker("sqlite", beforeController+2, false, 2*time.Minute)
+
+	t.Logf("SQLite disruption 2/2: kill -9 objectfs-node-daemon on %s", node1)
+	killNodeDaemonOnNode(t, harness, node1)
+	if holderPodAfter, holderRestartsAfter, holderErr := daemonPodOnNode(node1, "objectfs-fuse-holder"); holderErr != nil || holderPodAfter != holderPodBefore || holderRestartsAfter != holderRestartsBefore {
+		t.Fatalf("objectfs-fuse-holder changed across node-daemon kill: before=(%s,%d) after=(%s,%d) err=%v",
+			holderPodBefore, holderRestartsBefore, holderPodAfter, holderRestartsAfter, holderErr)
+	}
+	if mountDeviceAfter := runChecked(writerPod, 30*time.Second, "stat", "-c", "%d", "/data"); mountDeviceAfter != mountDeviceBefore {
+		t.Fatalf("/data mount device changed across node-daemon kill: before=%s after=%s", mountDeviceBefore, mountDeviceAfter)
+	}
+	if _, err := waitForFsyncRecovery(ctx, t, harness, writerPod, 2*time.Minute); err != nil {
+		t.Fatalf("Fsync recovery failed after node-daemon kill: %v", err)
+	}
+	waitWorker("sqlite", afterController+2, false, 2*time.Minute)
+	sqliteBatches := waitWorker("sqlite", 0, true, 2*time.Minute)
+
+	expectedSQLite := fmt.Sprintf("wal\nok\n%d|%d|%d", sqliteBatches*40, sqliteBatches, sqliteBatches*20)
+	verifySQLite := func(podName string) {
+		t.Helper()
+		actual := runChecked(podName, 30*time.Second, "sqlite3", "-cmd", ".timeout 60000", "/data/chaos.db",
+			"PRAGMA journal_mode; PRAGMA integrity_check; SELECT COUNT(*), COUNT(DISTINCT batch), SUM(CASE WHEN value LIKE '%-upd' THEN 1 ELSE 0 END) FROM items;")
+		if actual != expectedSQLite {
+			t.Fatalf("SQLite verification mismatch on %s:\ngot:\n%s\nwant:\n%s", podName, actual, expectedSQLite)
+		}
+	}
+	verifySQLite(writerPod)
+	t.Logf("SQLite WAL + VACUUM verified on %s (batches=%d, rows=%d)", writerPod, sqliteBatches, sqliteBatches*40)
+
+	// Phase 2: git commits, branches, merges, and git gc --aggressive across controller restart.
+	startWorker("git", `rm -rf /data/repo && git init -q -b main /data/repo && cd /data/repo
+git config user.name "e2e" && git config user.email "e2e@example.com" && git config gc.auto 0
+mkdir -p src && printf 'initial\n' > README.md && git add README.md && git commit -q -m "initial"
+round=0
+while [ ! -f /tmp/git.stop ]; do
+  round=$((round + 1))
+  branch="feature-$round"
+  git checkout -q -b "$branch"
+  for step in 1 2 3; do
+    for file in 1 2 3 4 5; do printf 'round=%d step=%d file=%d payload=%0256d\n' "$round" "$step" "$file" "$((round * 100 + step * 10 + file))" > "src/r${round}_f${file}.txt"; done
+    git add src && git commit -q -m "branch $branch step $step"
+  done
+  git checkout -q main && printf 'main round %d\n' "$round" >> README.md && git add README.md && git commit -q -m "main round $round"
+  git merge -q --no-ff "$branch" -m "merge $branch" && git gc --aggressive --prune=now -q
+  printf '%d\n' "$round" > /tmp/git.count.tmp && mv /tmp/git.count.tmp /tmp/git.count
+done`)
+
+	beforeGitKill := waitWorker("git", 1, false, 2*time.Minute)
+	forceKillController("Git disruption 1/1")
+	waitWorker("git", beforeGitKill+1, false, 2*time.Minute)
+	gitRounds := waitWorker("git", 0, true, 2*time.Minute)
+
+	expectedHead := runGit(writerPod, 30*time.Second, "rev-parse", "HEAD")
+	expectedCommits := strconv.Itoa(1 + gitRounds*5)
+	if actualCommits := runGit(writerPod, 30*time.Second, "rev-list", "--count", "HEAD"); actualCommits != expectedCommits {
+		t.Fatalf("Git commit count mismatch on %s: got %s want %s", writerPod, actualCommits, expectedCommits)
+	}
+	t.Logf("Git workload finished on %s (rounds=%d, commits=%s, HEAD=%s)", writerPod, gitRounds, expectedCommits, expectedHead)
+
+	// Phase 3: unmount on node1, remount ReadWriteOncePod PVC on node2, and verify both SQLite and git.
+	deletePodBounded(t, harness, writerPod, "default", 2*time.Minute)
+	harness.KubectlApplyContent(verifierPod, torturePVCPodYAML(verifierPod, node2, pvcName, 3600))
+	if err := harness.WaitForPodReady(verifierPod, "default", 2*time.Minute); err != nil {
+		t.Fatalf("Verifier pod %s failed to start on %s: %v", verifierPod, node2, err)
+	}
+
+	verifySQLite(verifierPod)
+	runGit(verifierPod, 1*time.Minute, "fsck", "--full", "--strict")
+	if status := runGit(verifierPod, 30*time.Second, "status", "--porcelain"); status != "" {
+		t.Fatalf("Git working tree dirty on %s: %q", verifierPod, status)
+	}
+	if gotHead, gotCommits := runGit(verifierPod, 30*time.Second, "rev-parse", "HEAD"), runGit(verifierPod, 30*time.Second, "rev-list", "--count", "HEAD"); gotHead != expectedHead || gotCommits != expectedCommits {
+		t.Fatalf("Git state mismatch on %s: got (%s, %s), want (%s, %s)", verifierPod, gotHead, gotCommits, expectedHead, expectedCommits)
+	}
+	t.Logf("Verified SQLite WAL+VACUUM and git fsck --full --strict after remount on %s", node2)
+}
+
 // runInPodWithTimeout executes a command in a pod and aborts with a diagnostic dump if it exceeds timeout.
 func runInPodWithTimeout(t *testing.T, h *Harness, podName, namespace string, timeout time.Duration, cmd ...string) (string, error) {
 	t.Helper()
